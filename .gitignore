@@ -1,0 +1,112 @@
+# System & Deps
+/node_modules
+/.pnpm-store
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Build
+/.next/
+/out/
+/build
+/dist
+*.tsbuildinfo
+next-env.d.ts
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+lerna-debug.log*
+*.log
+/playwright-report/
+/test-results/
+/.playwright-mcp/
+
+# Environment Variables
+.env
+.env*.local
+.env.local
+.env.production
+.env.development
+.vercel
+
+# Security keys
+*.pem
+*.key
+
+# Editor
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+
+# Testing & Coverage
+/coverage
+/.nyc_output
+*.lcov
+.vitest
+
+# Cache
+.cache
+.turbo
+.eslintcache
+
+# Tooling
+.omo/
+.codegraph/
+.stylelintcache
+.parcel-cache
+
+# Temporary files
+*.tmp
+*.temp
+.temp
+.tmp
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+Desktop.ini
+
+# Legacy/Misc
+public/sw.js
+public/workbox-*.js
+public/swe-worker-*.js
+
+# Backup files
+*.bak
+*.backup
+*~
+*.orig
+
+# Debug files
+*.log.*
+*.pid
+*.seed
+*.pid.lock
+
+# Prisma
+/prisma/dev.db
+/prisma/dev.db-journal
+/public/uploads/*
+
+# Local Storage Cloud
+/storage/
+
+# Local DB backups (generated at runtime)
+/backups/
+repomix-output.xml
+.freebuff
+# Personal notes, plans and audit reports (kept locally, not published)
+.superpowers/
+docs/superpowers/
+docs/audit/

@@ -1,0 +1,127 @@
+import React from "react";
+import { motion } from "framer-motion";
+import Masonry from "react-masonry-css";
+import { FolderSearch, Loader2 } from "lucide-react";
+import { useTranslations } from "next-intl";
+
+import { MASONRY_BREAKPOINTS } from "@/lib/utils";
+import FileItem from "../FileItem";
+import EmptyState from "../EmptyState";
+import { FileBrowserViewProps } from "./types";
+
+export default function GalleryView({
+  files,
+  onItemClick,
+  onItemContextMenu,
+  activeFileId,
+  focusedIndex = -1,
+  onShareClick,
+  onDetailsClick,
+  onDownloadClick,
+  isAdmin,
+  onDragStart,
+  onFileDrop,
+  onPrefetchItem,
+  onToggleFavorite,
+  selectedFiles,
+  isBulkMode,
+  shareLinks,
+  density,
+  isFetchingNextPage,
+  nextPageToken,
+  navigatingId,
+  onUploadClick,
+}: FileBrowserViewProps) {
+  const t = useTranslations("FileList");
+  const tBrowser = useTranslations("FileBrowser");
+
+  if (files.length === 0 && !isFetchingNextPage) {
+    return (
+      <div className="text-center py-20 text-muted-foreground col-span-full">
+        <EmptyState
+          icon={FolderSearch}
+          title={t("emptyTitle")}
+          message={t("emptyMessage")}
+          action={
+            onUploadClick
+              ? { label: tBrowser("upload"), onClick: onUploadClick }
+              : null
+          }
+        />
+      </div>
+    );
+  }
+
+  return (
+    <motion.div
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+    >
+      <Masonry
+        breakpointCols={MASONRY_BREAKPOINTS}
+        className="flex w-auto -ml-4"
+        columnClassName="pl-4 bg-clip-padding"
+      >
+        {files.map((file, index) => {
+          const isShared =
+            !file.uploadStatus &&
+            shareLinks.some(
+              (link) => !link.isCollection && link.path.includes(file.id),
+            );
+          const isFocused = index === focusedIndex;
+
+          return (
+            <div key={file.id} className="mb-4">
+              <div
+                data-file-index={index}
+                className={
+                  isFocused
+                    ? "ring-2 ring-primary ring-offset-2 ring-offset-background rounded-lg pb-2"
+                    : "pb-2"
+                }
+              >
+                <FileItem
+                  file={file}
+                  onClick={(e) => onItemClick(file, e)}
+                  onContextMenu={(event) => onItemContextMenu(event, file)}
+                  isSelected={selectedFiles.some((f) => f.id === file.id)}
+                  isActive={!isBulkMode && activeFileId === file.id}
+                  isBulkMode={isBulkMode}
+                  onShare={(e) => onShareClick(e, file)}
+                  onShowDetails={(e) => onDetailsClick(e, file)}
+                  onDownload={(e) => onDownloadClick(e, file)}
+                  onToggleFavorite={(e) => onToggleFavorite?.(e, file)}
+                  isAdmin={isAdmin}
+                  onDragStart={(e) => onDragStart(e, file)}
+                  onFileDrop={onFileDrop}
+                  onMouseEnter={() => {
+                    if (onPrefetchItem && !file.uploadStatus) {
+                      onPrefetchItem(file);
+                    }
+                  }}
+                  density={density}
+                  isShared={isShared}
+                  uploadProgress={file.uploadProgress}
+                  uploadStatus={file.uploadStatus}
+                  uploadError={file.uploadError}
+                  isNavigating={navigatingId === file.id}
+                />
+              </div>
+            </div>
+          );
+        })}
+      </Masonry>
+
+      <div className="flex justify-center items-center p-8 mb-16">
+        {isFetchingNextPage ? (
+          <Loader2 className="animate-spin text-primary" />
+        ) : !nextPageToken && files.length > 0 ? (
+          <span className="text-sm text-muted-foreground">
+            {t("endOfList")}
+          </span>
+        ) : null}
+      </div>
+    </motion.div>
+  );
+}

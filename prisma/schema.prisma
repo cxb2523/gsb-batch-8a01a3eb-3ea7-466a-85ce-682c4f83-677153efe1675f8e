@@ -1,0 +1,180 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String?
+  access_token      String?
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String?
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model User {
+  id                    String    @id @default(cuid())
+  name                  String?
+  email                 String?   @unique
+  emailVerified         DateTime?
+  image                 String?
+  /// ADMIN | EDITOR | USER (session may also use GUEST)
+  role                  String    @default("USER")
+  /// bcrypt hash for email+password login (non-env users)
+  passwordHash          String?
+  /// TOTP shared secret; only meaningful when twoFactorEnabled
+  twoFactorSecret       String?
+  twoFactorEnabled      Boolean   @default(false)
+  /// Set once legacy Redis credentials were copied to this row
+  credentialsMigratedAt DateTime?
+  /// Bumped to sign the user out everywhere (role, password or 2FA change)
+  sessionVersion        Int       @default(0)
+  accounts              Account[]
+  sessions              Session[]
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+model ActivityLog {
+  id        String @id @default(cuid())
+  type      String
+  timestamp Float
+  severity  String
+
+  itemName          String?
+  itemId            String?
+  itemSize          String?
+  itemType          String?
+  userEmail         String?
+  userId            String?
+  userRole          String?
+  targetUser        String?
+  destinationFolder String?
+  sourcePath        String?
+  targetPath        String?
+  status            String?
+  error             String?
+  errorCode         String?
+  ipAddress         String?
+  userAgent         String?
+  country           String?
+  city              String?
+  metadata          String?
+
+  @@index([type])
+  @@index([timestamp])
+  @@index([severity])
+  @@index([userEmail])
+}
+
+model ShareLink {
+  id            String    @id @default(cuid())
+  path          String
+  token         String    @unique
+  jti           String    @unique
+  expiresAt     DateTime
+  loginRequired Boolean   @default(false)
+  itemName      String
+  isCollection  Boolean   @default(false)
+  views         Int       @default(0)
+  createdAt     DateTime  @default(now())
+  createdBy     String?
+  revokedAt     DateTime?
+
+  maxUses         Int?
+  preventDownload Boolean @default(false)
+  hasWatermark    Boolean @default(false)
+  watermarkText   String?
+  directDownload  Boolean @default(false)
+
+  @@index([expiresAt])
+  @@index([createdAt])
+  @@index([createdBy])
+}
+
+/// Durable folder ACL (source of truth). Redis `folder:access:*` is a cache.
+model FolderAccess {
+  id        String   @id @default(cuid())
+  folderId  String
+  email     String
+  createdAt DateTime @default(now())
+
+  @@unique([folderId, email])
+  @@index([email])
+  @@index([folderId])
+}
+
+model ProtectedFolder {
+  id        String   @id @default(cuid())
+  folderId  String   @unique
+  password  String?
+  createdAt DateTime @default(now())
+}
+
+/// Admin-managed API keys for external app access (scoped, revocable).
+model ApiKey {
+  id          String    @id @default(cuid())
+  name        String
+  keyPrefix   String    @unique
+  keyHash     String
+  permissions String[]
+  lastUsedAt  DateTime?
+  expiresAt   DateTime?
+  createdAt   DateTime  @default(now())
+  createdBy   String
+  revoked     Boolean   @default(false)
+}
+
+/// Durable search index for files (populated via reindex or on access).
+model FileIndex {
+  id           String   @id
+  name         String
+  mimeType     String
+  folderId     String
+  source       String
+  size         Int?
+  modifiedTime DateTime @default(now())
+  createdAt    DateTime @default(now())
+  /// Extracted full-text content for PDF/DOCX/TXT files (nullable).
+  contentText  String?
+
+  @@index([name])
+  @@index([folderId])
+  @@index([mimeType])
+}
+
+model AdminConfig {
+  key   String @id
+  value String
+}

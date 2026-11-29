@@ -1,0 +1,113 @@
+import bcrypt from "bcryptjs";
+import { db } from "@/lib/db";
+import { getPasswordHash, setPasswordHash } from "@/lib/credentials";
+import { revokeSessions } from "@/lib/session-version";
+import { logger } from "@/lib/logger";
+import { constantTimeEqual } from "@/lib/security";
+
+export type UserRole = "ADMIN" | "EDITOR" | "USER";
+
+export interface ManagedUser {
+  email: string;
+  role: UserRole;
+  hasPassword: boolean;
+  name?: string | null;
+}
+
+export async function setUserPassword(
+  email: string,
+  password: string,
+): Promise<void> {
+  const hash = await bcrypt.hash(password, 10);
+  await setPasswordHash(email, hash);
+}
+
+function normalizeAdminEmails(): string[] {
+  return (process.env.ADMIN_EMAILS || "")
+    .split(",")
+    .map((e) =>
+      e
+        .trim()
+        .toLowerCase()
+        .replace(/^["']|["']$/g, ""),
+    )
+    .filter(Boolean);
+}
+
+export async function verifyUserPassword(
+  email: string,
+  password: string,
+): Promise<boolean> {
+  const normalized = email.toLowerCase().trim();
+
+  // 1. Check the user's own password (set by an admin or via profile)
+  const hash = await getPasswordHash(normalized);
+  if (hash) {
+    try {
+      if (await bcrypt.compare(password, hash)) return true;
+    } catch (err) {
+      logger.error(
+        { err, email: normalized },
+        "Failed to verify user password",
+      );
+    }
+  }
+
+  // 2. Check env var passwords (for admin users from ADMIN_PASSWORD/ADMIN_PASSWORD_HASH)
+  if (normalizeAdminEmails().includes(normalized)) {
+    const envPassHash = (process.env.ADMIN_PASSWORD_HASH || "")
+      .trim()
+      .replace(/^["']|["']$/g, "");
+    if (envPassHash) {
+      return bcrypt.compare(password, envPassHash);
+    }
+    const envPass = (process.env.ADMIN_PASSWORD || "")
+      .trim()
+      .replace(/^["']|["']$/g, "");
+    if (envPass) {
+      return constantTimeEqual(password, envPass);
+    }
+  }
+
+  return false;
+}
+
+export async function hasUserPassword(email: string): Promise<boolean> {
+  return !!(await getPasswordHash(email));
+}
+
+export async function upsertUser(
+  email: string,
+  role: UserRole,
+  password?: string,
+): Promise<ManagedUser> {
+  const normalized = email.toLowerCase().trim();
+  await db.user.upsert({
+    where: { email: normalized },
+    create: { email: normalized, role, name: normalized.split("@")[0] },
+    update: { role },
+  });
+  // The role lives in the JWT; end existing sessions so it takes effect now.
+  await revokeSessions(normalized);
+  if (password) await setUserPassword(normalized, password);
+
+  return {
+    email: normalized,
+    role,
+    hasPassword: password ? true : await hasUserPassword(normalized),
+    name: normalized.split("@")[0],
+  };
+}
+
+export async function changeOwnPassword(
+  email: string,
+  currentPassword: string,
+  nextPassword: string,
+): Promise<void> {
+  const normalized = email.toLowerCase().trim();
+  const valid = await verifyUserPassword(normalized, currentPassword);
+  if (!valid) {
+    throw new Error("CURRENT_PASSWORD_INVALID");
+  }
+  await setUserPassword(normalized, nextPassword);
+}
