@@ -166,6 +166,7 @@
   class PlayerUI {
     #elements = {};
     #config = playerConfig;
+    #loadingIndicator = null;
 
     constructor() {
       this.#initElements();
@@ -324,18 +325,29 @@
     }
 
     showLoadingIndicator() {
+      this.hideLoadingIndicator();
       this.#elements.waveformContainer.style.opacity = '0';
 
       const loadingIndicator = document.createElement('div');
       loadingIndicator.className = 'wavesurfer-loading';
       this.#elements.playerBox.appendChild(loadingIndicator);
 
+      this.#loadingIndicator = loadingIndicator;
       return loadingIndicator;
     }
 
     hideLoadingIndicator(indicator) {
-      indicator?.remove();
-      this.#elements.waveformContainer.style.opacity = '1';
+      // `undefined` means "hide whatever is currently shown"; an explicit
+      // (possibly stale/null) indicator must never clear a newer session's loader.
+      const target = indicator === undefined ? this.#loadingIndicator : indicator;
+      if (!target) return;
+
+      if (target === this.#loadingIndicator) {
+        this.#loadingIndicator = null;
+        this.#elements.waveformContainer.style.opacity = '1';
+      }
+
+      target.remove();
     }
 
     showErrorMessage(message) {
@@ -706,11 +718,13 @@
   }
 
   class AudioPlayer {
-    #wavesurfer = null;
+    // One live audio session at a time. A session owns a WaveSurfer instance,
+    // its MediaElementSource/GainNode graph and AudioContext, plus every pending
+    // callback (once-handlers and timers) that must be invalidated on switch.
+    #session = null;
+    #sourcedMedia = new WeakSet();
     #currentVolume = 0.8;
     #currentSliderPos = 0.8;
-    #gainNode = null;
-    #audioContext = null;
     #currentSpeed = 1;
     #ui;
     #stateManager;
@@ -727,31 +741,36 @@
       this.#eventManager = new PlayerEventManager(this.#ui, this, this.#stateManager);
       this.#loadPlayerState();
 
-      storageChangeCallbacks['boostEnabled'] = (enabled) => {
-        const { BOOST_THRESHOLD } = playerConfig;
-        if (enabled) {
-          this.#currentSliderPos = this.#currentSliderPos * BOOST_THRESHOLD;
-        } else {
-          if (this.#currentSliderPos > BOOST_THRESHOLD) {
-            this.#currentSliderPos = 1;
-          } else {
-            this.#currentSliderPos = this.#currentSliderPos / BOOST_THRESHOLD;
-          }
-        }
-        this.#currentVolume = this.#sliderToWavesurferVolume(this.#currentSliderPos);
-        if (this.#wavesurfer) this.#wavesurfer.setVolume(this.#currentVolume);
-        if (this.#gainNode) this.#gainNode.gain.value = this.#sliderToGain(this.#currentSliderPos);
-        this.#stateManager.saveGain(this.#currentSliderPos, cachedPS.rememberVolume);
-        this.#ui.updateVolumeBar(this.#currentSliderPos);
+      storageChangeCallbacks['boostEnabled'] = () => {
+        this.#applyBoostSetting();
       };
     }
 
     async #loadInitialSettings() {
-      this.#currentSliderPos = await this.#stateManager.loadGain(cachedPS.rememberVolume);
-      this.#currentSpeed = await this.#stateManager.loadSpeed(cachedPS.rememberPlaybackSpeed);
-      this.#currentVolume = this.#sliderToWavesurferVolume(this.#currentSliderPos);
+      const [sliderPos, speed] = await Promise.all([
+        this.#stateManager.loadGain(cachedPS.rememberVolume),
+        this.#stateManager.loadSpeed(cachedPS.rememberPlaybackSpeed),
+      ]);
+
+      this.#currentSliderPos = this.#clampSlider(sliderPos);
+      this.#currentSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1;
+      this.#currentVolume = this.#computeAudibility(this.#currentSliderPos).volume;
       this.#ui.updateVolumeBar(this.#currentSliderPos);
       this.#ui.updateSpeedUI(this.#currentSpeed, this.#currentSpeed);
+    }
+
+    // Keep the effective loudness stable while the slider scale switches between
+    // normal and boosted ranges. Enabling compresses [0,1] into [0,BOOST_THRESHOLD];
+    // disabling expands it back, clamping anything that was only reachable via gain.
+    #applyBoostSetting() {
+      const threshold = playerConfig.BOOST_THRESHOLD;
+      const slider = this.#currentSliderPos;
+      const rescaled = cachedPS.boostEnabled ? slider * threshold : slider / threshold;
+
+      this.#currentSliderPos = this.#clampSlider(rescaled);
+      this.#applyOutput(this.#session);
+      this.#stateManager.saveGain(this.#currentSliderPos, cachedPS.rememberVolume);
+      this.#ui.updateVolumeBar(this.#currentSliderPos);
     }
 
     async #loadPlayerState() {
@@ -779,51 +798,190 @@
       }
     }
 
-    #sliderToWavesurferVolume(sliderPos) {
-      if (!cachedPS.boostEnabled) return sliderPos;
-      const { BOOST_THRESHOLD } = playerConfig;
-      return sliderPos <= BOOST_THRESHOLD ? sliderPos / BOOST_THRESHOLD : 1;
+    #clampSlider(value) {
+      const num = Number(value);
+      if (!Number.isFinite(num)) return 0.8;
+      return Math.max(0, Math.min(1, num));
     }
 
-    #sliderToGain(sliderPos) {
-      if (!cachedPS.boostEnabled) return 1;
+    // Single source of truth for the slider -> (media volume, boost gain) mapping.
+    // Both values are derived from the same clamped slider position so the UI bar,
+    // the media element volume and the gain node can never disagree.
+    #computeAudibility(sliderPos) {
       const { BOOST_THRESHOLD, MAX_GAIN } = playerConfig;
-      if (sliderPos <= BOOST_THRESHOLD) return 1;
-      const boostFraction = (sliderPos - BOOST_THRESHOLD) / (1 - BOOST_THRESHOLD);
-      return 1 + boostFraction * (MAX_GAIN - 1);
+      const pos = this.#clampSlider(sliderPos);
+
+      if (!cachedPS.boostEnabled) {
+        return { volume: pos, gain: 1 };
+      }
+
+      if (pos <= BOOST_THRESHOLD) {
+        return { volume: Math.max(0, Math.min(1, pos / BOOST_THRESHOLD)), gain: 1 };
+      }
+
+      const boostFraction = (pos - BOOST_THRESHOLD) / (1 - BOOST_THRESHOLD);
+      return {
+        volume: 1,
+        gain: Math.max(1, Math.min(MAX_GAIN, 1 + boostFraction * (MAX_GAIN - 1))),
+      };
     }
 
-    #setupGainNode() {
-      if (!this.#wavesurfer) return;
-      const mediaEl = this.#wavesurfer.getMediaElement();
-      if (!mediaEl) return;
+    // Push the current slider setting onto a session's media element and gain node.
+    #applyOutput(session) {
+      const { volume, gain } = this.#computeAudibility(this.#currentSliderPos);
+      this.#currentVolume = volume;
 
-      if (!this.#audioContext) {
-        this.#audioContext = new AudioContext();
+      const ws = session && !session.destroyed ? session.wavesurfer : null;
+      if (ws) {
+        ws.setVolume(volume);
       }
 
-      if (this.#gainNode) {
-        this.#gainNode.disconnect();
+      if (ws && session.gainNode) {
+        try {
+          // Assign directly: the boost toggle is the only thing that changes this
+          // value, and keeping it in lockstep with the slider avoids moments where
+          // `gain.value` briefly disagrees with the volume bar.
+          session.gainNode.gain.value = gain;
+        } catch {
+          /* context torn down between check and write */
+        }
       }
 
-      const source = this.#audioContext.createMediaElementSource(mediaEl);
-      this.#gainNode = this.#audioContext.createGain();
-      source.connect(this.#gainNode);
-      this.#gainNode.connect(this.#audioContext.destination);
-      this.#gainNode.gain.value = this.#sliderToGain(this.#currentSliderPos);
-
-      if (this.#audioContext.state === 'suspended') {
-        this.#audioContext.resume();
+      if (ws && session.audioContext?.state === 'suspended') {
+        try {
+          session.audioContext.resume()?.catch?.(() => {});
+        } catch {}
       }
     }
 
-    initWaveSurfer() {
-      if (this.#wavesurfer) {
-        this.#wavesurfer.destroy();
-        this.#wavesurfer = null;
+    // Build the MediaElementSource -> GainNode -> destination graph exactly once
+    // per media element. Re-creating a source for the same element throws
+    // InvalidStateError, so the element is tracked in a WeakSet as a guard.
+    #setupGainNode(session) {
+      const ws = session?.wavesurfer;
+      if (!ws || session.destroyed) return;
+
+      const mediaEl = ws.getMediaElement?.();
+      if (!mediaEl || this.#sourcedMedia.has(mediaEl)) return;
+
+      let ctx = session.audioContext;
+      if (!ctx) {
+        try {
+          ctx = new AudioContext();
+          session.audioContext = ctx;
+        } catch (e) {
+          console.warn('Sheetify: unable to create AudioContext', e);
+          return;
+        }
       }
 
-      this.#wavesurfer = WaveSurfer.create({
+      let source;
+      try {
+        source = ctx.createMediaElementSource(mediaEl);
+      } catch (e) {
+        // Element already owned by another context/source: play without boost.
+        console.warn('Sheetify: unable to route audio through gain node', e);
+        return;
+      }
+      this.#sourcedMedia.add(mediaEl);
+
+      session.sourceNode = source;
+      session.gainNode = ctx.createGain();
+      source.connect(session.gainNode);
+      session.gainNode.connect(ctx.destination);
+      session.gainNode.gain.value = this.#computeAudibility(this.#currentSliderPos).gain;
+
+      this.#applyOutput(session);
+    }
+
+    #isCurrentSession(session) {
+      return session !== null && session === this.#session && !session.destroyed;
+    }
+
+    // Autoplay can be rejected by the browser (no user gesture, media tainted);
+    // that is an expected outcome, not an error worth an unhandled rejection.
+    #safePlay(wavesurfer) {
+      try {
+        const playback = wavesurfer.play();
+        if (playback && typeof playback.catch === 'function') {
+          playback.catch(() => {});
+        }
+      } catch {}
+    }
+
+    #schedule(session, fn, delay = 0) {
+      const id = setTimeout(() => {
+        session.timers.delete(id);
+        if (this.#isCurrentSession(session)) fn();
+      }, delay);
+      session.timers.add(id);
+      return id;
+    }
+
+    // Invalidate and tear down a session: pending once-listeners, delayed updates,
+    // the gain graph and the AudioContext all belong to the session and die with it.
+    #disposeSession(session) {
+      if (!session || session.destroyed) return;
+
+      session.destroyed = true;
+      if (this.#session === session) this.#session = null;
+
+      session.timers.forEach((id) => clearTimeout(id));
+      session.timers.clear();
+
+      session.listeners.forEach((off) => {
+        try {
+          off?.();
+        } catch {
+          /* listener already removed by the emitter */
+        }
+      });
+      session.listeners = [];
+
+      // Stop the media first: the gain graph and context may only be torn down
+      // once nothing is still streaming through them.
+      const ws = session.wavesurfer;
+      session.wavesurfer = null;
+      if (ws) {
+        try {
+          ws.stop();
+        } catch {}
+        try {
+          ws.destroy();
+        } catch (e) {
+          console.warn('Sheetify: error destroying WaveSurfer', e);
+        }
+      }
+
+      try {
+        session.sourceNode?.disconnect();
+      } catch {}
+      try {
+        session.gainNode?.disconnect();
+      } catch {}
+      session.sourceNode = null;
+      session.gainNode = null;
+
+      const ctx = session.audioContext;
+      session.audioContext = null;
+      if (ctx && ctx.state !== 'closed') {
+        try {
+          ctx.close?.().catch(() => {});
+        } catch {}
+      }
+
+      if (session.loadingIndicator) {
+        this.#ui.hideLoadingIndicator(session.loadingIndicator);
+        session.loadingIndicator = null;
+      }
+    }
+
+    // Create a brand new session, retiring the previous one first so that any
+    // still-pending callbacks from the old load can no longer observe it.
+    #createSession() {
+      this.#disposeSession(this.#session);
+
+      const wavesurfer = WaveSurfer.create({
         container: this.#ui.getElement('waveformContainer'),
         waveColor: playerConfig.waveColor,
         progressColor: playerConfig.progressColor,
@@ -844,111 +1002,166 @@
         splitChannels: false
       });
 
-      this.#setupWaveSurferEvents();
+      const session = {
+        url: null,
+        wavesurfer,
+        audioContext: null,
+        sourceNode: null,
+        gainNode: null,
+        loadingIndicator: null,
+        listeners: [],
+        timers: new Set(),
+        ready: false,
+        failed: false,
+        destroyed: false,
+      };
+
+      this.#session = session;
+      wavesurfer.setVolume(this.#currentVolume);
+      wavesurfer.setPlaybackRate(this.#currentSpeed);
+      this.#bindSessionEvents(session);
+      return session;
     }
 
-    #setupWaveSurferEvents() {
-      this.#wavesurfer.setVolume(this.#currentVolume);
-      this.#wavesurfer.setPlaybackRate(this.#currentSpeed);
+    // Every long-lived WaveSurfer listener checks the session identity, so an
+    // obsolete instance can never repaint the UI or trigger playback.
+    #bindSessionEvents(session) {
+      const ws = session.wavesurfer;
 
-      this.#wavesurfer.on('ready', () => {
-        const loadingIndicator = this.#ui.showLoadingIndicator();
-        this.#ui.hideLoadingIndicator(loadingIndicator);
-        this.#ui.updateTimeDisplay(0, this.#wavesurfer.getDuration());
-        this.#ui.updatePlayPauseIcons(this.#wavesurfer.isPlaying());
-        this.#setupGainNode();
-        this.#wavesurfer.play();
+      ws.on('audioprocess', () => {
+        if (!this.#isCurrentSession(session)) return;
+        this.#ui.updateTimeDisplay(ws.getCurrentTime(), ws.getDuration());
       });
 
-      this.#wavesurfer.on('audioprocess', () => {
-        this.#ui.updateTimeDisplay(this.#wavesurfer.getCurrentTime(), this.#wavesurfer.getDuration());
+      ws.on('seek', () => {
+        if (!this.#isCurrentSession(session)) return;
+        this.#ui.updateTimeDisplay(ws.getCurrentTime(), ws.getDuration());
       });
 
-      this.#wavesurfer.on('seek', () => {
-        this.#ui.updateTimeDisplay(this.#wavesurfer.getCurrentTime(), this.#wavesurfer.getDuration());
+      ws.on('click', () => {
+        if (!this.#isCurrentSession(session)) return;
+        this.#ui.updateTimeDisplay(ws.getCurrentTime(), ws.getDuration());
       });
 
-      this.#wavesurfer.on('click', () => {
-        this.#ui.updateTimeDisplay(this.#wavesurfer.getCurrentTime(), this.#wavesurfer.getDuration());
-      });
-
-      this.#wavesurfer.on('finish', () => {
+      ws.on('finish', () => {
+        if (!this.#isCurrentSession(session)) return;
         this.#ui.updatePlayPauseIcons(false);
-        this.#stateManager.getSetting('playbackMode', 'pause').then(mode => {
-          if (mode === 'loop') {
-            this.#wavesurfer.seekTo(0);
-            this.#wavesurfer.play();
-          }
+        this.#stateManager.getSetting('playbackMode', 'pause').then((mode) => {
+          if (mode !== 'loop' || !this.#isCurrentSession(session)) return;
+          ws.seekTo(0);
+          this.#safePlay(ws);
         });
       });
 
-      this.#wavesurfer.on('play', () => this.#ui.updatePlayPauseIcons(true));
-      this.#wavesurfer.on('pause', () => this.#ui.updatePlayPauseIcons(false));
+      ws.on('play', () => {
+        if (this.#isCurrentSession(session)) this.#ui.updatePlayPauseIcons(true);
+      });
+
+      ws.on('pause', () => {
+        if (this.#isCurrentSession(session)) this.#ui.updatePlayPauseIcons(false);
+      });
 
       this.#ui.getElement('playPauseBtn').onclick = () => this.togglePlayPause();
     }
 
     async loadAudio(url) {
-      this.initWaveSurfer();
+      this.#ui.showPlayer();
 
-      if (this.#wavesurfer.getMediaElement()?.src !== url) {
-        const loadingIndicator = this.#ui.showLoadingIndicator();
-        this.#ui.createTimeDisplay();
-
-        this.#wavesurfer.once('error', () => {
-          this.#ui.hideLoadingIndicator(loadingIndicator);
-          this.#ui.showErrorMessage('failedToLoadAudio');
-        });
-
-        this.#wavesurfer.once('ready', () => {
-          this.#ui.hideErrorMessage();
-          this.#ui.hideLoadingIndicator(loadingIndicator);
-          this.#wavesurfer.setPlaybackRate(this.#currentSpeed);
-          this.#wavesurfer.seekTo(0);
-          this.#ui.updateTimeDisplay(0, this.#wavesurfer.getDuration());
-
-          setTimeout(() => {
-            this.updateWaveformSize();
-          }, 0);
-        });
-
-        this.#wavesurfer.load(url);
-      } else if (this.#wavesurfer.isPlaying()) {
-        this.#wavesurfer.pause();
-      } else {
-        this.#wavesurfer.play();
+      const current = this.#session;
+      if (current && !current.destroyed && current.url === url) {
+        // Re-clicking the link that is already loaded toggles playback; while it
+        // is still decoding keep the in-flight session untouched. A failed
+        // session falls through so the same URL can be retried.
+        if (current.ready) {
+          this.#ui.hideLoadingIndicator();
+          if (current.wavesurfer.isPlaying()) {
+            current.wavesurfer.pause();
+          } else {
+            this.#safePlay(current.wavesurfer);
+          }
+          return;
+        }
+        if (!current.failed) return;
       }
 
-      this.#ui.showPlayer();
+      const session = this.#createSession();
+      session.url = url;
+
+      this.#ui.hideErrorMessage();
+      this.#ui.createTimeDisplay();
+      session.loadingIndicator = this.#ui.showLoadingIndicator();
+
+      // `once` returns the unbind function in this WaveSurfer build; register it
+      // with the session so switching sources cancels it before it can fire.
+      const offReady = session.wavesurfer.once('ready', () => {
+        if (!this.#isCurrentSession(session)) return;
+        session.ready = true;
+
+        this.#ui.hideErrorMessage();
+        this.#ui.hideLoadingIndicator(session.loadingIndicator);
+        session.loadingIndicator = null;
+        this.#setupGainNode(session);
+        this.#applyOutput(session);
+        session.wavesurfer.setPlaybackRate(this.#currentSpeed);
+        session.wavesurfer.seekTo(0);
+        this.#ui.updateTimeDisplay(0, session.wavesurfer.getDuration());
+
+        this.#schedule(session, () => {
+          if (this.#isCurrentSession(session)) this.updateWaveformSize();
+        }, 0);
+
+        // Autoplay may be blocked without a user gesture; the error is expected
+        // and must not become an unhandled rejection.
+        this.#safePlay(session.wavesurfer);
+      });
+
+      const offError = session.wavesurfer.once('error', (error) => {
+        if (!this.#isCurrentSession(session)) return;
+
+        session.failed = true;
+        // Media load failures are routine (offline host, CORS, bad URL); the UI
+        // already reports them, so keep the console signal low-noise.
+        console.debug?.('Sheetify: failed to load audio', error);
+        this.#ui.hideLoadingIndicator(session.loadingIndicator);
+        session.loadingIndicator = null;
+        this.#ui.showErrorMessage('failedToLoadAudio');
+      });
+
+      session.listeners.push(offReady, offError);
+
+      // WaveSurfer reports failures through its 'error' event; swallow the
+      // rejected promise too so a superseded/failed request never surfaces as
+      // an unhandled rejection.
+      const loading = session.wavesurfer.load(url);
+      if (loading && typeof loading.catch === 'function') {
+        loading.catch(() => {});
+      }
     }
 
     togglePlayPause() {
-      if (this.#wavesurfer) {
-        this.#wavesurfer.playPause();
+      const session = this.#session;
+      if (!session || session.destroyed) return;
+
+      if (session.wavesurfer.isPlaying()) {
+        session.wavesurfer.pause();
+      } else {
+        this.#safePlay(session.wavesurfer);
       }
     }
 
     seek(offset) {
-      if (this.#wavesurfer) {
-        this.#wavesurfer.skip(offset);
-        this.#ui.updateTimeDisplay(this.#wavesurfer.getCurrentTime(), this.#wavesurfer.getDuration());
+      const session = this.#session;
+      if (session && !session.destroyed) {
+        session.wavesurfer.skip(offset);
+        this.#ui.updateTimeDisplay(session.wavesurfer.getCurrentTime(), session.wavesurfer.getDuration());
       }
     }
 
     setVolume(sliderPos) {
-      this.#currentSliderPos = sliderPos;
-      this.#currentVolume = this.#sliderToWavesurferVolume(sliderPos);
-      this.#stateManager.saveGain(sliderPos, cachedPS.rememberVolume);
-
-      if (this.#wavesurfer) {
-        this.#wavesurfer.setVolume(this.#currentVolume);
-      }
-      if (this.#gainNode) {
-        this.#gainNode.gain.value = this.#sliderToGain(sliderPos);
-      }
-      if (this.#audioContext?.state === 'suspended') {
-        this.#audioContext.resume();
-      }
+      this.#currentSliderPos = this.#clampSlider(sliderPos);
+      this.#stateManager.saveGain(this.#currentSliderPos, cachedPS.rememberVolume);
+      this.#applyOutput(this.#session);
+      this.#ui.updateVolumeBar(this.#currentSliderPos);
     }
 
     getVolume() {
@@ -956,39 +1169,30 @@
     }
 
     setPlaybackSpeed(speed) {
-      this.#currentSpeed = speed;
-      this.#stateManager.saveSpeed(speed, cachedPS.rememberPlaybackSpeed);
+      const value = Number(speed);
+      this.#currentSpeed = Number.isFinite(value) && value > 0 ? value : 1;
+      this.#stateManager.saveSpeed(this.#currentSpeed, cachedPS.rememberPlaybackSpeed);
 
-      if (this.#wavesurfer) {
-        this.#wavesurfer.setPlaybackRate(speed);
+      const session = this.#session;
+      if (session && !session.destroyed) {
+        session.wavesurfer.setPlaybackRate(this.#currentSpeed);
       }
 
-      this.#ui.updateSpeedUI(speed, speed);
+      this.#ui.updateSpeedUI(this.#currentSpeed, this.#currentSpeed);
     }
 
     updateWaveformSize() {
-      if (this.#wavesurfer) {
+      const session = this.#session;
+      if (session && !session.destroyed) {
         const height = this.#ui.getElement('playerBox').offsetHeight;
-        this.#wavesurfer.setOptions({ height });
+        session.wavesurfer.setOptions({ height });
       }
     }
 
     destroy() {
-      if (this.#wavesurfer) {
-        this.#wavesurfer.stop();
-        this.#wavesurfer.destroy();
-        this.#wavesurfer = null;
-      }
-
-      if (this.#gainNode) {
-        this.#gainNode.disconnect();
-        this.#gainNode = null;
-      }
-
-      if (this.#audioContext) {
-        this.#audioContext.close();
-        this.#audioContext = null;
-      }
+      this.#disposeSession(this.#session);
+      this.#ui.hideLoadingIndicator();
+      this.#ui.hideErrorMessage();
 
       if (!cachedPS.rememberPlaybackSpeed) {
         this.#currentSpeed = 1;
@@ -998,14 +1202,14 @@
 
       if (!cachedPS.rememberVolume) {
         this.#currentSliderPos = 0.8;
-        this.#currentVolume = this.#sliderToWavesurferVolume(0.8);
+        this.#currentVolume = this.#computeAudibility(0.8).volume;
         this.#stateManager.saveGain(0.8, false);
         this.#ui.updateVolumeBar(0.8);
       }
     }
 
     isInitialized() {
-      return this.#wavesurfer !== null;
+      return this.#session !== null && !this.#session.destroyed;
     }
 
     hasAudioExtension(url) {
