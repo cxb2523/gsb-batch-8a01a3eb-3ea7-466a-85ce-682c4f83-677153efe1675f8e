@@ -861,16 +861,25 @@
         let strings = [];
         let audioContext;
         let masterGainNode;
+        let outputBusNode; // Final output bus (post volume / reverb), also the recording tap point
         let oscillators = [];
         let gainNodes = [];
         let harmonicGains = []; // Array to store gain nodes for harmonics
+        let vibratoOscillators = []; // Vibrato LFOs (must be stopped with the rest of the batch)
+        let vibratoGains = [];       // Vibrato depth gain nodes
         let reverbNode; // Add reverb node
         let dryGainNode;  // Add dry gain node reference
         let wetGainNode;  // Add wet gain node reference
+        let audioInitPromise = null; // Guards against creating more than one AudioContext
         let mediaRecorder;
         let isRecording = false;
         let recordingStartTime = 0;
         let recordingInterval;
+        // WAV capture state (nodes are created per recording session and released on stop)
+        let recordScriptNode = null;
+        let recordSinkNode = null;
+        let audioSamples = [];
+        let isCapturing = false;
         let soundWaveCircles = [];
         
         // Set up the canvas
@@ -1014,9 +1023,15 @@
                 if (settings.isPlaying && audioContext) {
                     const stringGain = gainNodes[this.index];
                     const harmonicGainsArray = harmonicGains[this.index];
+                    const stringOscillators = oscillators[this.index];
                     const instrument = instruments[settings.instrument];
+
+                    // Voices may be mid-rebuild (e.g. instrument just switched); skip
+                    // this pluck instead of scheduling against stale/missing nodes.
+                    if (!stringGain || !harmonicGainsArray || !stringOscillators) return;
+
                     const now = audioContext.currentTime;
-                    
+
                     // Get instrument envelope settings
                     const envelope = instrument.envelope || {
                         attack: 0.01,
@@ -1039,17 +1054,18 @@
 
                     // Calculate brightness factor
                     const brightness = Math.min(1, this.pluckStrength / 30);
-                    
-                    // Adjust harmonic gains
+
+                    // Adjust harmonic gains (guard against harmonic-count changes)
                     harmonicGainsArray.forEach((harmonicGain, index) => {
                         const harmonic = instrument.harmonics[index];
+                        if (!harmonic) return;
                         const adjustedAmplitude = harmonic.amplitude * (1 + brightness * (harmonic.multiple - 1));
                         harmonicGain.gain.setValueAtTime(adjustedAmplitude, now);
                     });
-                    
+
                     // Apply position detune to all oscillators
                     const detuneBase = (relativePosition - 0.5) * 20; // Reduced detune range
-                    oscillators[this.index].forEach((osc, index) => {
+                    stringOscillators.forEach((osc, index) => {
                         // Progressive detuning - higher harmonics get more variation
                         const harmonicDetune = detuneBase + (Math.random() - 0.5) * (index + 1) * 2;
                         osc.detune.setValueAtTime(harmonicDetune, now);
@@ -1458,169 +1474,220 @@
             }
         }
         
-        // Audio initialization
+        // Audio initialization (idempotent: exactly one AudioContext and one node graph)
         async function initAudio() {
-            try {
-                audioContext = new (window.AudioContext || window.webkitAudioContext)();
-                await audioContext.resume();
+            if (audioInitPromise) return audioInitPromise;
 
-                // Create nodes
-                masterGainNode = audioContext.createGain();
-                masterGainNode.gain.value = 0.7; // Reduce overall volume
-
-                // Create reverb node
-                reverbNode = audioContext.createConvolver();
-                const impulseResponse = await createImpulseResponse();
-                reverbNode.buffer = impulseResponse;
-
-                // Create dry/wet mix nodes
-                dryGainNode = audioContext.createGain();
-                wetGainNode = audioContext.createGain();
-                
-                // Set initial gain values
-                dryGainNode.gain.value = 0.7;
-                wetGainNode.gain.value = 0.3;
-
-                setupAudioRouting();
-
-                // Create oscillators
-                createOscillators();
-
-                // WAV recorder setup
-                let audioSamples = [];
-                let isCapturing = false;
-
-                // Set up a processor node and analyser for capturing audio
-                const scriptNode = audioContext.createScriptProcessor(4096, 2, 2);
-                const analyser = audioContext.createAnalyser();
-                masterGainNode.connect(analyser);
-                analyser.connect(scriptNode);
-                scriptNode.connect(audioContext.destination);
-
-                // For WAV recording
-                scriptNode.onaudioprocess = function(event) {
-                    if (!isCapturing) return;
-
-                    // Get audio data from both channels
-                    const left = event.inputBuffer.getChannelData(0);
-                    const right = event.inputBuffer.getChannelData(1);
-
-                    // Interleave the channels and store
-                    const samples = new Float32Array(left.length * 2);
-                    for (let i = 0; i < left.length; i++) {
-                        samples[i * 2] = left[i];
-                        samples[i * 2 + 1] = right[i];
+            audioInitPromise = (async function() {
+                try {
+                    if (!audioContext) {
+                        audioContext = new (window.AudioContext || window.webkitAudioContext)();
                     }
+                    await audioContext.resume();
 
-                    audioSamples.push(samples);
-                };
+                    // Volume / mute stage. Its gain always mirrors the current settings.
+                    masterGainNode = audioContext.createGain();
+                    masterGainNode.gain.value = settings.isPlaying ? settings.volume : 0;
 
-                // Helper to start/stop WAV recording
-                const wavRecorder = {
-                    start: function() {
-                        audioSamples = [];
-                        isCapturing = true;
-                    },
-                    stop: function() {
-                        isCapturing = false;
-                        return this.createWavFile();
-                    },
-                    createWavFile: function() {
-                        // Combine all audio samples
-                        let totalLength = 0;
-                        for (let i = 0; i < audioSamples.length; i++) {
-                            totalLength += audioSamples[i].length;
+                    // Final output bus: dry and wet paths converge here, after the
+                    // volume stage. Recording taps this node, so the captured WAV is
+                    // exactly what the user hears (including mute and instrument changes).
+                    outputBusNode = audioContext.createGain();
+                    outputBusNode.gain.value = 1;
+                    outputBusNode.connect(audioContext.destination);
+
+                    // Create reverb node
+                    reverbNode = audioContext.createConvolver();
+                    const impulseResponse = await createImpulseResponse();
+                    reverbNode.buffer = impulseResponse;
+
+                    // Create dry/wet mix nodes
+                    dryGainNode = audioContext.createGain();
+                    wetGainNode = audioContext.createGain();
+                    dryGainNode.gain.value = 1;
+                    wetGainNode.gain.value = 0;
+
+                    setupAudioRouting();
+
+                    // Create oscillators
+                    createOscillators();
+
+                    // Recorder facade. Capture nodes are created per recording session
+                    // and released on stop (see ensureRecordingChain/releaseRecordingChain).
+                    mediaRecorder = {
+                        start: function() {
+                            startAudioCapture();
+                        },
+                        stop: function() {
+                            stopAudioCapture();
                         }
+                    };
+                } catch (error) {
+                    console.warn('Non-critical audio initialization error:', error);
+                }
+            })();
 
-                        const combinedSamples = new Float32Array(totalLength);
-                        let offset = 0;
-                        for (let i = 0; i < audioSamples.length; i++) {
-                            combinedSamples.set(audioSamples[i], offset);
-                            offset += audioSamples[i].length;
-                        }
+            return audioInitPromise;
+        }
 
-                        // Create WAV file
-                        const wavBuffer = this.createWavBuffer(combinedSamples);
-                        return new Blob([wavBuffer], { type: 'audio/wav' });
-                    },
-                    createWavBuffer: function(samples) {
-                        const numChannels = 2;
-                        const sampleRate = audioContext.sampleRate;
-                        const bitsPerSample = 16;
-                        const bytesPerSample = bitsPerSample / 8;
-                        const blockAlign = numChannels * bytesPerSample;
+        // ---- WAV capture chain -------------------------------------------
+        // Capture nodes live only while a recording is in progress. The tap point
+        // (outputBusNode) survives instrument/reverb rebuilds, so recording continues
+        // seamlessly and never captures the same signal twice.
+        function ensureRecordingChain() {
+            if (!audioContext || !outputBusNode) return false;
+            if (recordScriptNode) return true;
 
-                        // Convert float samples to 16-bit PCM
-                        const numSamples = samples.length / numChannels;
-                        const pcmData = new DataView(new ArrayBuffer(numSamples * blockAlign));
+            recordScriptNode = audioContext.createScriptProcessor(4096, 2, 2);
+            recordScriptNode.onaudioprocess = function(event) {
+                if (!isCapturing) return;
 
-                        let pcmOffset = 0;
-                        for (let i = 0; i < samples.length; i++) {
-                            // Convert float to int16
-                            const sample = Math.max(-1, Math.min(1, samples[i]));
-                            const val = sample < 0 ? sample * 0x8000 : sample * 0x7FFF;
-                            pcmData.setInt16(pcmOffset, val, true);
-                            pcmOffset += bytesPerSample;
-                        }
+                const input = event.inputBuffer;
+                const left = input.getChannelData(0);
+                const right = input.numberOfChannels > 1 ? input.getChannelData(1) : left;
 
-                        // Create WAV file header
-                        const headerSize = 44;
-                        const dataSize = pcmData.byteLength;
-                        const wavData = new DataView(new ArrayBuffer(headerSize + dataSize));
+                // Interleave the channels and store
+                const samples = new Float32Array(left.length * 2);
+                for (let i = 0; i < left.length; i++) {
+                    samples[i * 2] = left[i];
+                    samples[i * 2 + 1] = right[i];
+                }
 
-                        // RIFF chunk descriptor
-                        this.writeString(wavData, 0, 'RIFF');
-                        wavData.setUint32(4, 36 + dataSize, true);
-                        this.writeString(wavData, 8, 'WAVE');
+                audioSamples.push(samples);
+            };
 
-                        // fmt sub-chunk
-                        this.writeString(wavData, 12, 'fmt ');
-                        wavData.setUint32(16, 16, true);          // SubChunk1Size
-                        wavData.setUint16(20, 1, true);           // AudioFormat (PCM)
-                        wavData.setUint16(22, numChannels, true); // NumChannels
-                        wavData.setUint32(24, sampleRate, true);  // SampleRate
-                        wavData.setUint32(28, sampleRate * blockAlign, true); // ByteRate
-                        wavData.setUint16(32, blockAlign, true);  // BlockAlign
-                        wavData.setUint16(34, bitsPerSample, true); // BitsPerSample
+            // Silent sink keeps the ScriptProcessor pulling audio without adding
+            // a second audible copy of the output signal.
+            recordSinkNode = audioContext.createGain();
+            recordSinkNode.gain.value = 0;
 
-                        // data sub-chunk
-                        this.writeString(wavData, 36, 'data');
-                        wavData.setUint32(40, dataSize, true);
+            outputBusNode.connect(recordScriptNode);
+            recordScriptNode.connect(recordSinkNode);
+            recordSinkNode.connect(audioContext.destination);
+            return true;
+        }
 
-                        // Copy PCM data
-                        const wavBytes = new Uint8Array(wavData.buffer);
-                        const pcmBytes = new Uint8Array(pcmData.buffer);
-                        wavBytes.set(pcmBytes, headerSize);
+        function releaseRecordingChain() {
+            isCapturing = false;
+            if (recordScriptNode) {
+                recordScriptNode.onaudioprocess = null;
+                try { recordScriptNode.disconnect(); } catch (e) {}
+                recordScriptNode = null;
+            }
+            if (recordSinkNode) {
+                try { recordSinkNode.disconnect(); } catch (e) {}
+                recordSinkNode = null;
+            }
+        }
 
-                        return wavData.buffer;
-                    },
-                    writeString: function(view, offset, string) {
-                        for (let i = 0; i < string.length; i++) {
-                            view.setUint8(offset + i, string.charCodeAt(i));
-                        }
-                    }
-                };
+        function startAudioCapture() {
+            if (!ensureRecordingChain()) return;
+            audioSamples = [];
+            isCapturing = true;
+        }
 
-                // Use our custom WAV recorder instead of MediaRecorder
-                mediaRecorder = {
-                    start: function() {
-                        wavRecorder.start();
-                    },
-                    stop: function() {
-                        const wavBlob = wavRecorder.stop();
-                        const now = new Date();
-                        const timestamp = `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
-                        const url = URL.createObjectURL(wavBlob);
+        function stopAudioCapture() {
+            if (!recordScriptNode) {
+                isCapturing = false;
+                return;
+            }
 
-                        // Create download link
-                        const a = document.createElement('a');
-                        a.href = url;
-                        a.download = `aether-strings-${timestamp}.wav`;
-                        a.click();
-                    }
-                };
-            } catch (error) {
-                console.warn('Non-critical audio initialization error:', error);
+            isCapturing = false;
+            const wavBlob = buildWavBlob();
+            // Free the capture nodes and buffered samples before handing off the file.
+            releaseRecordingChain();
+            audioSamples = [];
+
+            if (!wavBlob) return;
+
+            const now = new Date();
+            const timestamp = `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+            const url = URL.createObjectURL(wavBlob);
+
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `aether-strings-${timestamp}.wav`;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+
+            // Release the object URL so repeated recordings do not leak memory.
+            setTimeout(function() {
+                URL.revokeObjectURL(url);
+            }, 1000);
+        }
+
+        function buildWavBlob() {
+            let totalLength = 0;
+            for (let i = 0; i < audioSamples.length; i++) {
+                totalLength += audioSamples[i].length;
+            }
+
+            const combinedSamples = new Float32Array(totalLength);
+            let offset = 0;
+            for (let i = 0; i < audioSamples.length; i++) {
+                combinedSamples.set(audioSamples[i], offset);
+                offset += audioSamples[i].length;
+            }
+
+            const wavBuffer = buildWavBuffer(combinedSamples);
+            return new Blob([wavBuffer], { type: 'audio/wav' });
+        }
+
+        function buildWavBuffer(samples) {
+            const numChannels = 2;
+            const sampleRate = audioContext.sampleRate;
+            const bitsPerSample = 16;
+            const bytesPerSample = bitsPerSample / 8;
+            const blockAlign = numChannels * bytesPerSample;
+
+            // Convert float samples to 16-bit PCM
+            const numSamples = samples.length / numChannels;
+            const pcmData = new DataView(new ArrayBuffer(numSamples * blockAlign));
+
+            let pcmOffset = 0;
+            for (let i = 0; i < samples.length; i++) {
+                const sample = Math.max(-1, Math.min(1, samples[i]));
+                const val = sample < 0 ? sample * 0x8000 : sample * 0x7FFF;
+                pcmData.setInt16(pcmOffset, val, true);
+                pcmOffset += bytesPerSample;
+            }
+
+            // Create WAV file header
+            const headerSize = 44;
+            const dataSize = pcmData.byteLength;
+            const wavData = new DataView(new ArrayBuffer(headerSize + dataSize));
+
+            // RIFF chunk descriptor
+            writeAscii(wavData, 0, 'RIFF');
+            wavData.setUint32(4, 36 + dataSize, true);
+            writeAscii(wavData, 8, 'WAVE');
+
+            // fmt sub-chunk
+            writeAscii(wavData, 12, 'fmt ');
+            wavData.setUint32(16, 16, true);            // SubChunk1Size
+            wavData.setUint16(20, 1, true);             // AudioFormat (PCM)
+            wavData.setUint16(22, numChannels, true);   // NumChannels
+            wavData.setUint32(24, sampleRate, true);    // SampleRate
+            wavData.setUint32(28, sampleRate * blockAlign, true); // ByteRate
+            wavData.setUint16(32, blockAlign, true);    // BlockAlign
+            wavData.setUint16(34, bitsPerSample, true); // BitsPerSample
+
+            // data sub-chunk
+            writeAscii(wavData, 36, 'data');
+            wavData.setUint32(40, dataSize, true);
+
+            // Copy PCM data
+            const wavBytes = new Uint8Array(wavData.buffer);
+            const pcmBytes = new Uint8Array(pcmData.buffer);
+            wavBytes.set(pcmBytes, headerSize);
+
+            return wavData.buffer;
+        }
+
+        function writeAscii(view, offset, string) {
+            for (let i = 0; i < string.length; i++) {
+                view.setUint8(offset + i, string.charCodeAt(i));
             }
         }
 
@@ -1641,43 +1708,77 @@
             return impulse;
         }
 
-        // Function to handle audio routing
+        // Function to handle audio routing.
+        // Graph: stringGain -> masterGainNode (volume/mute) -> dry/wet mix -> outputBusNode -> destination.
+        // The recording tap lives on outputBusNode, so every routing change stays in the capture path.
         function setupAudioRouting() {
-            if (!audioContext || !masterGainNode || !reverbNode || !dryGainNode || !wetGainNode) return;
+            if (!audioContext || !masterGainNode || !reverbNode || !dryGainNode || !wetGainNode || !outputBusNode) return;
 
-            // Disconnect existing connections
+            // Disconnect existing connections before rewiring
             masterGainNode.disconnect();
             dryGainNode.disconnect();
             wetGainNode.disconnect();
             reverbNode.disconnect();
 
-            // Set up new routing
             if (settings.reverbEnabled) {
-                // Split signal path
+                // Split signal path: dry + reverb send
                 masterGainNode.connect(dryGainNode);
                 masterGainNode.connect(reverbNode);
                 reverbNode.connect(wetGainNode);
-                
-                // Mix dry and wet signals
-                dryGainNode.connect(audioContext.destination);
-                wetGainNode.connect(audioContext.destination);
 
-                // Adjust mix based on slider
-                const mix = Math.min(settings.reverbAmount * 0.5, 0.5); // Cap reverb amount
+                // Mix dry and wet signals into the shared output bus
+                dryGainNode.connect(outputBusNode);
+                wetGainNode.connect(outputBusNode);
+
+                const mix = Math.max(0, Math.min(1, settings.reverbAmount));
                 wetGainNode.gain.value = mix;
-                dryGainNode.gain.value = 0.7 - (mix * 0.3); // Compensate dry signal
+                dryGainNode.gain.value = 1 - mix;
             } else {
                 // Direct routing when reverb is disabled
-                masterGainNode.connect(audioContext.destination);
+                masterGainNode.connect(outputBusNode);
+                wetGainNode.gain.value = 0;
+                dryGainNode.gain.value = 1;
             }
         }
 
-        // Update reverb when slider changes
-        if (reverbSlider) {
-            reverbSlider.addEventListener('input', function() {
-                settings.reverbAmount = parseFloat(this.value);
-                setupAudioRouting();
-            });
+        // Apply the volume stage so it always reflects play/mute state and the slider.
+        // Mute must be *truly* silent: the reverb convolver can ring for ~2s after its
+        // input stops, so we gate the final output bus as well as the volume stage.
+        // Unmute restores the slider value (never a fixed level).
+        function applyMasterGain(immediate) {
+            if (!audioContext || !masterGainNode) return;
+            const playing = settings.isPlaying;
+            const masterTarget = playing ? settings.volume : 0;
+            const busTarget = playing ? 1 : 0;
+            const now = audioContext.currentTime;
+
+            masterGainNode.gain.cancelScheduledValues(now);
+            if (outputBusNode) outputBusNode.gain.cancelScheduledValues(now);
+
+            if (immediate) {
+                masterGainNode.gain.setValueAtTime(masterTarget, now);
+                if (outputBusNode) outputBusNode.gain.setValueAtTime(busTarget, now);
+            } else {
+                masterGainNode.gain.setValueAtTime(masterGainNode.gain.value, now);
+                masterGainNode.gain.linearRampToValueAtTime(masterTarget, now + 0.08);
+                if (outputBusNode) {
+                    outputBusNode.gain.setValueAtTime(outputBusNode.gain.value, now);
+                    outputBusNode.gain.linearRampToValueAtTime(busTarget, now + 0.08);
+                }
+            }
+        }
+
+        // Briefly squash the output bus to flush stateful tails (e.g. the reverb
+        // convolver) after a routing change, then restore the bus to its correct
+        // level. Keeps the live signal and the recording tap aligned.
+        function gateOutputBus(duration) {
+            if (!audioContext || !outputBusNode) return;
+            const now = audioContext.currentTime;
+            const gate = duration || 0.02;
+            const restore = settings.isPlaying ? 1 : 0;
+            outputBusNode.gain.cancelScheduledValues(now);
+            outputBusNode.gain.setValueAtTime(0, now);
+            outputBusNode.gain.linearRampToValueAtTime(restore, now + gate);
         }
 
         // Animation loop
@@ -1911,6 +2012,11 @@
         }
 
         function initUIControls() {
+            // Wire UI handlers exactly once; re-running would duplicate every listener
+            // (double-toggling mute, double-applying routing, etc.).
+            if (initUIControls._done) return;
+            initUIControls._done = true;
+
             console.log("Initializing UI controls");
 
             const playBtn = document.getElementById('playBtn');
@@ -2076,20 +2182,17 @@
                     }
 
                     settings.isPlaying = !settings.isPlaying;
-                    this.classList.toggle('active');
+                    this.classList.toggle('active', settings.isPlaying);
 
                     if (settings.isPlaying) {
                         playBtn.innerHTML = '<i class="ph ph-speaker-high"></i>';
                     } else {
                         playBtn.innerHTML = '<i class="ph ph-speaker-slash"></i>';
-
-                        // Mute all strings
-                        if (masterGainNode) {
-                            masterGainNode.gain.cancelScheduledValues(audioContext.currentTime);
-                            masterGainNode.gain.setValueAtTime(masterGainNode.gain.value, audioContext.currentTime);
-                            masterGainNode.gain.linearRampToValueAtTime(0, audioContext.currentTime + 0.1);
-                        }
                     }
+
+                    // Mute ramps the output to 0; unmute restores the slider value
+                    // (never a hardcoded level).
+                    applyMasterGain(false);
                 });
             }
 
@@ -2108,7 +2211,7 @@
             }
 
             if (instrumentSelect) {
-                instrumentSelect.addEventListener('change', function() {
+                instrumentSelect.addEventListener('change', async function() {
                     const selectedInstrument = this.value;
                     console.log("Instrument changed to: " + selectedInstrument);
 
@@ -2120,23 +2223,35 @@
                         instrumentDescription.textContent = instruments[selectedInstrument].description;
                     }
 
+                    // Rebuild the voice batch for the new instrument. Recording keeps
+                    // running because the capture tap is upstream on the output bus;
+                    // a short gate flushes the old instrument's reverb tail so the
+                    // WAV only carries post-switch output.
+                    await initAudio();
+                    gateOutputBus();
                     createOscillators();
                 });
             }
 
             if (reverbToggle) {
-                reverbToggle.addEventListener('change', function() {
+                reverbToggle.addEventListener('change', async function() {
                     settings.reverbEnabled = this.checked;
+
+                    // Toggle the mix, then rebuild the batch so nothing from the old
+                    // routing lingers. A short bus gate flushes the convolver tail so
+                    // an in-flight recording only contains post-toggle output.
+                    await initAudio();
+                    gateOutputBus();
+                    setupAudioRouting();
                     createOscillators();
                 });
             }
 
             if (reverbMixSlider) {
                 reverbMixSlider.addEventListener('input', function() {
-                    const value = parseFloat(this.value);
-                    if (wetGainNode && dryGainNode) {
-                        wetGainNode.gain.value = value;
-                        dryGainNode.gain.value = 1 - value;
+                    settings.reverbAmount = parseFloat(this.value);
+                    if (settings.reverbEnabled) {
+                        setupAudioRouting();
                     }
                 });
             }
@@ -2170,25 +2285,53 @@
             }
         }
 
-        // Function to create oscillators for the current instrument
-        function createOscillators() {
-            console.log("Creating oscillators for instrument: " + settings.instrument);
+        // Tear down every node belonging to the current voice batch.
+        // Stops and disconnects oscillators, harmonic gains, vibrato LFOs + depth
+        // gains, and each string's gain so nothing can keep sounding or stay on a
+        // recording path after an instrument/reverb rebuild.
+        function teardownOscillators() {
+            const stopNode = function(node) {
+                if (!node) return;
+                try {
+                    if (typeof node.stop === 'function') node.stop(0);
+                } catch (e) { /* already stopped */ }
+                try { node.disconnect(); } catch (e) { /* already disconnected */ }
+            };
+            const disconnectNode = function(node) {
+                if (!node) return;
+                try { node.disconnect(); } catch (e) { /* already disconnected */ }
+            };
 
-            // Clean up existing oscillators and gain nodes
-            oscillators.forEach(oscArray => {
-                oscArray.forEach(osc => osc.stop());
-            });
+            vibratoOscillators.forEach(oscArray => oscArray.forEach(stopNode));
+            vibratoGains.forEach(gainArray => gainArray.forEach(disconnectNode));
+            oscillators.forEach(oscArray => oscArray.forEach(stopNode));
+            harmonicGains.forEach(gainArray => gainArray.forEach(disconnectNode));
+            gainNodes.forEach(disconnectNode);
+
             oscillators = [];
             gainNodes = [];
             harmonicGains = [];
+            vibratoOscillators = [];
+            vibratoGains = [];
+        }
 
+        // Function to create oscillators for the current instrument
+        function createOscillators() {
+            if (!audioContext) return;
             const instrument = instruments[settings.instrument];
             if (!instrument) return;
+
+            // Fully stop and disconnect the previous batch before rebuilding.
+            teardownOscillators();
+
+            console.log("Creating oscillators for instrument: " + settings.instrument);
 
             // Create oscillators for each string
             for (let i = 0; i < NUM_STRINGS; i++) {
                 const stringOscillators = [];
                 const harmonicGainsArray = [];
+                const stringVibratoOscillators = [];
+                const stringVibratoGains = [];
                 const stringGain = audioContext.createGain();
                 stringGain.gain.value = 0;
 
@@ -2205,10 +2348,12 @@
                     vibratoGain.gain.value = baseFreq * instrument.vibrato.depth;
 
                     vibratoOsc.connect(vibratoGain);
+                    stringVibratoOscillators.push(vibratoOsc);
+                    stringVibratoGains.push(vibratoGain);
                 }
 
                 // Create oscillators for each harmonic
-                instrument.harmonics.forEach((harmonic, j) => {
+                instrument.harmonics.forEach((harmonic) => {
                     const osc = audioContext.createOscillator();
                     const harmonicGain = audioContext.createGain();
 
@@ -2234,40 +2379,28 @@
                     vibratoOsc.start();
                 }
 
-                // Connect through reverb if instrument has reverb settings
-                if (instrument.reverb && settings.reverbEnabled) {
-                    stringGain.connect(dryGainNode);
-                    stringGain.connect(reverbNode);
-                    wetGainNode.gain.value = instrument.reverb.mix;
-                    dryGainNode.gain.value = 1 - instrument.reverb.mix;
-                } else {
-                    stringGain.connect(masterGainNode);
-                }
+                // All string voices feed the volume stage. Reverb is applied once,
+                // globally, by setupAudioRouting(), so mute and the reverb toggle
+                // govern every instrument (including Ocarina) uniformly.
+                stringGain.connect(masterGainNode);
 
                 oscillators.push(stringOscillators);
                 gainNodes.push(stringGain);
                 harmonicGains.push(harmonicGainsArray);
+                vibratoOscillators.push(stringVibratoOscillators);
+                vibratoGains.push(stringVibratoGains);
             }
         }
     </script>
     <script>
-        document.addEventListener('DOMContentLoaded', async function() {
-            console.log("DOM content loaded");
-
-            initCanvas();
-            await initAudio();
-            createStrings();
-            animate();
-            initUIControls();
-        });
-    </script>
-    <script>
         const recordBtn = document.getElementById('recordBtn');
         if (recordBtn) {
-            recordBtn.addEventListener('click', function() {
-                if (!audioContext) {
-                    initAudio();
-                }
+            recordBtn.addEventListener('click', async function() {
+                // Guarantee the single shared audio graph exists before touching the recorder.
+                await initAudio();
+
+                const playBtnEl = document.getElementById('playBtn');
+                const recordingTimeEl = document.getElementById('recordingTime');
                 
                 if (!isRecording) {
                     // Start recording
@@ -2275,7 +2408,7 @@
                         mediaRecorder.start();
                         isRecording = true;
                         recordBtn.classList.add('recording');
-                        recordingTime.classList.add('visible');
+                        if (recordingTimeEl) recordingTimeEl.classList.add('visible');
                         
                         // Change to a red circle (dot) when recording
                         recordBtn.innerHTML = `
@@ -2288,11 +2421,14 @@
                         recordingStartTime = Date.now();
                         recordingInterval = setInterval(updateRecordingTime, 1000);
                         
-                        // Ensure audio is playing
+                        // Ensure audio is playing so the capture actually contains sound.
                         if (!settings.isPlaying) {
                             settings.isPlaying = true;
-                            playBtn.innerHTML = '<i class="ph ph-speaker-high"></i>';
-                            playBtn.classList.add('active');
+                            if (playBtnEl) {
+                                playBtnEl.innerHTML = '<i class="ph ph-speaker-high"></i>';
+                                playBtnEl.classList.add('active');
+                            }
+                            applyMasterGain(false);
                         }
                     } else {
                         alert('Recording is not supported in this browser.');
@@ -2303,7 +2439,7 @@
                         mediaRecorder.stop();
                         isRecording = false;
                         recordBtn.classList.remove('recording');
-                        recordingTime.classList.remove('visible');
+                        if (recordingTimeEl) recordingTimeEl.classList.remove('visible');
                         
                         // Change back to microphone icon
                         recordBtn.innerHTML = `
@@ -2369,34 +2505,16 @@
             });
         }
 
-        const reverbToggle = document.getElementById('reverbToggle');
-        if (reverbToggle) {
-            reverbToggle.checked = settings.reverbEnabled;
-            reverbToggle.addEventListener('change', function() {
-                settings.reverbEnabled = this.checked;
-                setupAudioRouting();
-            });
-        }
-
-        const reverbSlider = document.getElementById('reverbSlider');
-        if (reverbSlider) {
-            reverbSlider.value = settings.reverbAmount;
-            reverbSlider.addEventListener('input', function() {
-                settings.reverbAmount = parseFloat(this.value);
-                if (settings.reverbEnabled) {
-                    dryGainNode.gain.value = 1 - settings.reverbAmount;
-                    wetGainNode.gain.value = settings.reverbAmount;
-                }
-            });
-        }
+        // NOTE: reverb toggle/slider are wired once in initUIControls(). Binding them
+        // again here would double-apply routing changes and desync the audio graph.
 
         const volumeSlider = document.getElementById('volumeSlider');
         if (volumeSlider) {
+            volumeSlider.value = settings.volume;
             volumeSlider.addEventListener('input', function() {
                 settings.volume = parseFloat(this.value);
-                if (masterGainNode) {
-                    masterGainNode.gain.value = settings.volume;
-                }
+                // Respect mute: changing volume while muted keeps output at 0.
+                applyMasterGain(true);
             });
         }
     </script>
