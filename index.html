@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta id="browser-theme-color" name="theme-color" content="#101722"><title>生长树：图论</title>
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("treeGrow:theme")==="light"?"light":"dark"}catch{}</script>
+<link rel="stylesheet" href="./css/style.css">
+</head>
+<body>
+<main id="app">
+<section id="menu-screen" class="app-screen menu-screen">
+<div class="menu-orbit menu-orbit-one" aria-hidden="true"></div><div class="menu-orbit menu-orbit-two" aria-hidden="true"></div>
+<div class="menu-content">
+<div class="theme-toggle-host menu-theme-host" data-theme-host="menu"><button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换到浅色主题" aria-pressed="false" title="切换到浅色主题"><span class="theme-toggle-icon" aria-hidden="true">☀</span><span class="theme-toggle-label">浅色</span></button></div>
+<div class="game-mark" aria-hidden="true"><span></span><span></span><span></span><i></i></div>
+<p class="eyebrow">A GRAPH-BASED TERRITORY STRATEGY GAME</p>
+<h1>生长树<span>：图论</span></h1>
+<p class="menu-subtitle">生长你的树，连接你的领地，寻找对手结构中的弱点。</p>
+<nav class="menu-actions" aria-label="主菜单">
+<button id="new-game-btn" class="button button-primary">开始新游戏 <span>→</span></button>
+<button id="tutorial-menu-btn" class="button button-secondary">新手教程 <span>↗</span></button>
+<button id="continue-game-btn" class="button button-secondary" disabled>继续游戏</button>
+<button id="replay-menu-btn" class="button button-secondary">对局回放</button>
+<button id="load-menu-btn" class="button button-secondary">读取存档</button>
+<button id="rules-menu-btn" class="button button-text">游戏说明</button>
+</nav>
+<section id="rules-panel" class="rules-panel" hidden>
+<div class="rules-panel-heading"><h2>游戏目标</h2><button id="close-rules-btn" class="icon-button" aria-label="关闭游戏说明">×</button></div>
+<p>通过生长节点扩展树状结构，争夺地图区域，并利用图结构攻击对手。</p>
+<ul><li>进入敌方基地，或摧毁对方全部根节点即可获胜。</li><li>选择己方可生长节点，地图会标出合法目标区域。</li><li>不同节点结构受到攻击时会产生不同战斗结果。</li></ul>
+<p class="rules-note">完整规则请查看仓库中的 GAME-RULES.md。</p>
+</section>
+<footer class="menu-footer"><span>TREE GROW · STRATEGY / GRAPH THEORY</span><nav class="menu-links" aria-label="项目链接"><a href="https://github.com/zshebjtzs/tree-grow-game" target="_blank" rel="noopener noreferrer">项目仓库</a><a href="https://github.com/zshebjtzs" target="_blank" rel="noopener noreferrer">开发者 GitHub</a></nav></footer>
+</div></section>
+<section id="tutorial-screen" class="tutorial-screen" hidden>
+<header class="tutorial-header">
+<div><p class="eyebrow">INTERACTIVE TUTORIAL</p><h1>从零学会生长树</h1></div>
+<div class="tutorial-header-actions"><span id="tutorial-progress">第 1 / 10 节</span><button id="tutorial-exit" class="toolbar-button">退出教程</button><div class="theme-toggle-host" data-theme-host="tutorial"></div></div>
+</header>
+<div class="tutorial-layout">
+<div id="tutorial-canvas-container" class="tutorial-canvas-container">
+<canvas id="tutorialCanvas" width="1800" height="1200" aria-label="交互式教程地图"></canvas>
+</div>
+<aside class="tutorial-card">
+<p id="tutorial-chapter" class="tutorial-chapter"></p>
+<h2 id="tutorial-title"></h2>
+<p id="tutorial-body" class="tutorial-body"></p>
+<div class="tutorial-task"><strong>现在请这样做</strong><p id="tutorial-instruction"></p></div>
+<p id="tutorial-feedback" class="tutorial-feedback" role="status" aria-live="polite"></p>
+<div class="tutorial-actions"><button id="tutorial-reset" class="button button-secondary">从头开始</button><button id="tutorial-retry" class="button button-secondary" hidden>重试本节</button><button id="tutorial-next" class="button button-primary">继续 →</button></div>
+</aside>
+</div>
+</section>
+<section id="setup-screen" class="app-screen setup-screen" hidden>
+<div class="setup-card">
+<div class="setup-topbar"><button id="back-to-menu-btn" class="back-link">← 返回主菜单</button><div class="theme-toggle-host" data-theme-host="setup"></div></div>
+<p class="eyebrow">NEW MATCH</p><h1>对局配置</h1><p class="setup-description">分别配置双方控制方式，开始一场新的对局。</p>
+<div class="side-setup-grid">
+<section class="side-setup-card red-side-setup" aria-labelledby="red-side-title">
+<div class="side-setup-heading"><span class="side-setup-marker"></span><div><p class="side-setup-kicker">RED SIDE</p><h2 id="red-side-title">红方</h2></div></div>
+<div class="setup-field"><label for="red-control-select">控制方式</label><select id="red-control-select"><option value="human" selected>人工</option><option value="ai">AI</option></select></div>
+<div class="setup-field ai-difficulty-field" id="red-difficulty-group" hidden><label for="red-difficulty-select">AI 难度</label><select id="red-difficulty-select"><option value="beginner">入门</option><option value="easy">简单</option><option value="medium" selected>普通</option><option value="advanced">进阶</option><option value="hard">困难</option><option value="expert">专家</option></select></div>
+</section>
+<section class="side-setup-card blue-side-setup" aria-labelledby="blue-side-title">
+<div class="side-setup-heading"><span class="side-setup-marker"></span><div><p class="side-setup-kicker">BLUE SIDE</p><h2 id="blue-side-title">蓝方</h2></div></div>
+<div class="setup-field"><label for="blue-control-select">控制方式</label><select id="blue-control-select"><option value="human" selected>人工</option><option value="ai">AI</option></select></div>
+<div class="setup-field ai-difficulty-field" id="blue-difficulty-group" hidden><label for="blue-difficulty-select">AI 难度</label><select id="blue-difficulty-select"><option value="beginner">入门</option><option value="easy">简单</option><option value="medium" selected>普通</option><option value="advanced">进阶</option><option value="hard">困难</option><option value="expert">专家</option></select></div>
+</section>
+</div>
+<section class="map-setup-panel" aria-labelledby="map-setup-title">
+<div class="map-setup-heading"><span class="map-setup-kicker">MAP GENERATION</span><h2 id="map-setup-title">地图设置</h2></div>
+<div class="map-setup-fields">
+<div class="setup-field"><label for="area-count-input">区域数量</label><input id="area-count-input" type="number" min="20" max="100" step="1" value="50" required></div>
+<div class="setup-field"><label for="generation-seed-input">种子</label><input id="generation-seed-input" type="number" min="0" max="4294967295" step="1" placeholder="留空则随机生成"></div>
+</div>
+<p class="map-setup-hint">相同区域数量和种子将生成相同地图与初始根节点；种子留空时自动生成。</p>
+</section>
+<div class="setup-note"><span class="status-dot"></span> 双方基地仍由玩家依次部署；AI 仅在正式对局开始后行动。</div>
+<button id="start-game-btn" class="button button-primary setup-start">创建对局 <span>→</span></button>
+</div></section>
+<section id="game-screen" class="game-screen" hidden>
+<header id="ui-header" class="game-header">
+<div class="game-brand"><span class="brand-symbol">枝</span><div><strong>生长树：图论</strong><small>STRATEGY MATCH</small></div><nav class="game-menu-links" aria-label="项目链接"><a href="https://github.com/zshebjtzs/tree-grow-game" target="_blank" rel="noopener noreferrer">项目仓库</a><a href="https://github.com/zshebjtzs" target="_blank" rel="noopener noreferrer">开发者 GitHub</a></nav></div>
+<div id="game-status-area"><div class="status-row"><span class="status-chip" id="mode-indicator">双人对战</span><span class="status-chip map-seed-chip" id="map-seed-indicator" title="当前地图的复现种子">地图 50 · Seed —</span><span class="status-chip red-chip">红方节点 <strong id="red-node-count">0</strong></span><span class="status-chip blue-chip">蓝方节点 <strong id="blue-node-count">0</strong></span></div><div class="turn-controls"><div id="turnIndicator">准备开局</div><div class="audio-controls" aria-label="音效设置"><button id="audio-mute-btn" class="toolbar-button audio-mute-button" type="button" aria-pressed="false">音效：开</button><label class="audio-volume-label" for="audio-volume">音量</label><input id="audio-volume" class="audio-volume" type="range" min="0" max="1" step="0.05" value="0.32" aria-label="音效音量"></div><button id="pauseBtn" class="toolbar-button" disabled>暂停</button><button id="saveBtn" class="toolbar-button">保存</button><button id="loadBtn" class="toolbar-button">读档</button><button id="restartBtn" class="toolbar-button">重开</button><button id="menuBtn" class="toolbar-button">主菜单</button><button id="undo-red-btn" class="toolbar-button undo-button" type="button" hidden>悔棋 · 剩余 3</button><button id="undo-blue-btn" class="toolbar-button undo-button" type="button" hidden>悔棋 · 剩余 3</button><button id="undo-player-btn" class="toolbar-button undo-button" type="button" hidden>悔棋 · 剩余 3</button><button id="endTurn" class="toolbar-button toolbar-primary" disabled>跳过回合</button></div></div>
+<div class="theme-toggle-host game-theme-host" data-theme-host="game"></div>
+</header>
+<div class="game-stage"><div class="stage-caption"><span class="stage-indicator"></span><span id="stage-caption-text">基地部署</span><span class="stage-caption-note">默认完整显示 · 可缩放查看细节</span><div class="map-zoom-controls"><button id="viewport-mode-btn" class="zoom-button viewport-mode-button" type="button" aria-pressed="false">解锁地图</button><button id="zoom-out-btn" class="zoom-button" aria-label="缩小地图">−</button><span id="zoom-level" class="zoom-level">100%</span><button id="zoom-in-btn" class="zoom-button" aria-label="放大地图">+</button><button id="fit-map-btn" class="zoom-button fit-button">适应窗口</button><button id="reset-viewport-btn" class="zoom-button fit-button" type="button">恢复默认</button></div></div><div id="canvas-container" data-viewport-mode="locked"><span id="viewport-mode-hint" class="viewport-mode-hint">锁定状态：点击地图进行游戏操作</span>
+<span id="fullscreen-tip" class="fullscreen-tip" role="status">建议按 F11 进入全屏模式，以获得更大的地图视野和更好的游戏体验。</span><canvas id="gameCanvas" width="1800" height="1200" aria-label="生长树对局地图，地图已锁定，可进行游戏操作"></canvas></div><div class="game-footer" aria-label="对局信息面板">
+<section class="info-slot info-slot-ai" aria-label="AI 行动分析">
+<div class="info-slot-heading">AI 行动分析</div>
+<div class="info-slot-content"><p class="slot-empty-state">等待 AI 决策信息</p>
+<section id="ai-explanation" class="ai-explanation" aria-live="polite" hidden><div class="ai-explanation-heading"><span>决策依据</span><strong>AI 分析</strong></div><p id="ai-explanation-summary"></p><ul id="ai-explanation-details"></ul><small id="ai-explanation-stats"></small></section></div>
+</section>
+<section class="info-slot info-slot-combat" aria-label="战斗解析">
+<div class="info-slot-heading">战斗解析</div>
+<div class="info-slot-content"><p class="slot-empty-state">最近战斗结果将在此显示</p>
+<section id="combat-explanation" class="combat-explanation" aria-live="polite" hidden><div class="combat-explanation-heading"><span>最近战斗 · 规则解析</span><strong id="combat-explanation-title"></strong></div><p id="combat-explanation-detail"></p><small id="combat-explanation-meta"></small></section></div>
+</section>
+<section class="info-slot info-slot-status" aria-label="即时反馈">
+<div class="info-slot-heading">即时反馈</div>
+<div class="info-slot-content status-slot-content"><p id="game-hint" class="game-hint">点击地图区域，为红方选择基地。</p><div id="action-feedback" class="action-feedback" role="status" aria-live="polite" hidden></div><div class="node-legend" aria-label="节点图例"><span><i class="legend-dot red"></i>红方</span><span><i class="legend-dot blue"></i>蓝方</span><span><i class="legend-ring branch"></i>分叉</span><span><i class="legend-ring fortress"></i>堡垒</span><span><i class="legend-ring frozen"></i>冻结</span></div></div>
+</section>
+</div></div>
+</section>
+<section id="result-screen" class="app-screen result-screen" hidden>
+<div class="result-shell">
+<div class="theme-toggle-host result-theme-host" data-theme-host="result"></div>
+<header class="result-hero"><p class="eyebrow">MATCH COMPLETE</p><h1 id="result-title">对局结束</h1><p id="result-subtitle" class="result-subtitle"></p><div id="result-meta" class="result-meta"></div></header>
+<section class="result-panel result-overview-panel"><div class="result-section-heading"><h2>对局概览</h2><span>Match Overview</span></div><div id="result-overview" class="result-overview"></div></section>
+<section class="result-panel"><div class="result-section-heading"><h2>战略表现</h2><span>Strategic Performance</span></div><div id="result-strategy" class="result-comparison"></div></section>
+<section class="result-panel"><div class="result-section-heading"><h2>战斗表现</h2><span>Combat Performance</span></div><div id="result-combat" class="result-comparison"></div></section>
+<section class="result-panel"><div class="result-section-heading"><h2>关键事件</h2><span>最多展示 5 条</span></div><ol id="result-events" class="result-events"></ol><p id="result-events-empty" class="result-empty" hidden>本局没有记录到关键事件。</p></section>
+<footer class="result-actions"><button id="result-save-btn" class="button button-secondary">保存对局存档</button><button id="result-undo-red-btn" class="button button-secondary undo-button" type="button" hidden>红方悔棋</button><button id="result-undo-blue-btn" class="button button-secondary undo-button" type="button" hidden>蓝方悔棋</button><button id="result-undo-player-btn" class="button button-secondary undo-button" type="button" hidden>悔棋并继续</button><button id="result-rematch-btn" class="button button-primary">再来一局 <span>↻</span></button><button id="result-menu-btn" class="button button-secondary">返回主菜单</button></footer>
+</div></section>
+<section id="replay-screen" class="replay-screen" hidden>
+<header class="replay-header">
+    <div class="replay-header-brand">
+        <button id="replay-menu-btn-top" class="toolbar-button" type="button">← 主菜单</button>
+        <div><strong>对局回放</strong><small>READ-ONLY MATCH REVIEW</small></div>
+    </div>
+    <div class="replay-header-actions">
+        <span id="replay-file-name">尚未导入存档</span>
+        <button id="replay-import-btn" class="button button-primary" type="button">导入 .sav 存档</button><div class="theme-toggle-host" data-theme-host="replay"></div>
+        <input id="replay-file-input" type="file" accept=".sav,.json,application/json" hidden>
+    </div>
+</header>
+<div id="replay-empty" class="replay-empty">
+    <div class="replay-empty-mark">↗</div>
+    <h1>导入一份对局存档</h1>
+    <p>回放模式只读取存档中的棋谱，不会修改正式对局，也不会执行 AI。</p>
+    <button id="replay-empty-import-btn" class="button button-primary" type="button">选择存档文件</button>
+</div>
+<div id="replay-error" class="replay-error" role="alert" hidden></div>
+<div id="replay-import-progress" class="replay-import-progress" role="status" aria-live="polite" hidden>
+    <progress id="replay-import-progress-bar" max="100" value="0"></progress>
+    <span id="replay-import-progress-text">准备导入</span>
+    <button id="replay-import-cancel-btn" class="toolbar-button" type="button">取消导入</button>
+</div>
+<div id="replay-content" class="replay-content" hidden>
+    <section class="replay-board-column">
+        <div class="replay-board-heading">
+            <div><strong id="replay-position-title">开局</strong><span id="replay-position-meta">第 0 / 0 步</span></div>
+            <span class="replay-readonly-tag">只读回放</span>
+        </div>
+        <div id="replay-canvas-container" class="replay-canvas-container">
+            <canvas id="replayCanvas" width="1800" height="1200" aria-label="只读对局回放棋盘"></canvas>
+        </div>
+        <div class="replay-control-panel">
+            <div class="replay-transport">
+                <button id="replay-first-btn" class="toolbar-button" type="button" aria-label="回到开局" title="回到开局">|◀</button>
+                <button id="replay-prev-btn" class="toolbar-button" type="button">上一步</button>
+                <button id="replay-play-btn" class="toolbar-button toolbar-primary" type="button">播放</button>
+                <button id="replay-next-btn" class="toolbar-button" type="button">下一步</button>
+                <button id="replay-last-btn" class="toolbar-button" type="button" aria-label="跳到终局" title="跳到终局">▶|</button>
+                <label class="replay-speed-label" for="replay-speed-select">速度</label>
+                <select id="replay-speed-select" class="replay-speed-select">
+                    <option value="0.5">0.5×</option><option value="1" selected>1×</option>
+                    <option value="2">2×</option><option value="4">4×</option>
+                </select>
+                <div class="audio-controls replay-audio-controls" aria-label="回放音效设置">
+                    <button id="replay-audio-mute-btn" class="toolbar-button audio-mute-button" type="button" aria-pressed="false">音效：开</button>
+                    <label class="audio-volume-label" for="replay-audio-volume">音量</label>
+                    <input id="replay-audio-volume" class="audio-volume" type="range" min="0" max="1" step="0.05" value="0.32" aria-label="回放音效音量">
+                </div>
+            </div>
+            <div class="replay-progress-row">
+                <span id="replay-current-step">0</span>
+                <input id="replay-progress" type="range" min="0" max="0" value="0" step="1" aria-label="回放进度">
+                <span id="replay-total-steps">0</span>
+            </div>
+        </div>
+    </section>
+    <aside class="replay-sidebar">
+        <section class="replay-panel replay-summary-panel">
+            <div class="replay-panel-heading"><h2>对局信息</h2><span id="replay-action-count">0 步</span></div>
+            <div id="replay-metadata" class="replay-metadata"></div>
+            <p id="replay-warning" class="replay-warning" hidden></p>
+        </section>
+        <section class="replay-panel replay-timeline-panel">
+            <div class="replay-panel-heading"><h2>行动记录</h2><span>选择任意步骤</span></div>
+            <ol id="replay-action-list" class="replay-action-list"></ol>
+        </section>
+        <section class="replay-panel replay-detail-panel">
+            <div class="replay-panel-heading"><h2>当前局面</h2><span id="replay-detail-step">开局</span></div>
+            <div id="replay-action-detail" class="replay-action-detail"></div>
+        </section>
+    </aside>
+</div>
+</section>
+</main>
+<script type="module" src="./js/main.js"></script>
+</body></html>

@@ -1,0 +1,24 @@
+{
+  "name": "tree-grow-game",
+  "version": "1.7.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "test": "node --test",
+    "test:replay": "node --test tests/replay-*.test.js tests/save-codec.test.js",
+    "benchmark:ai": "node scripts/benchmark-ai.js",
+    "tournament:ai": "node scripts/tournament-ai.js",
+    "benchmark:replay": "node scripts/benchmark-replay-save.js",
+    "verify:pages": "node scripts/verify-pages-build.js",
+    "analyze:ai-save": "node scripts/analyze-ai-save.js"
+  },
+  "dependencies": {
+    "d3-delaunay": "^6.0.4"
+  },
+  "devDependencies": {
+    "vite": "^6.4.1"
+  }
+}
