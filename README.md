@@ -50,9 +50,32 @@ Use the "Set loop start" (shortcut "A" or num keypad divide) and "Set loop end" 
 
 To achieve maximum execution precision, you can fine adjust the loop points by moving them left and right by 10 or 100 milliseconds using the associated buttons. *NOTE: Please keep in mind that there can be very short silence gap when restarting the loop. This is normal and it can't be avoided*
 
+Changing the speed keeps the loop attached to the *recording*: the A/B points, their labels and the current position are converted from the old speed to the new one in one step, so the loop never jumps to the wrong place, even if you change speed while looping. If the new speed would make the loop shorter than the minimum serviced gap (see `LOOP_MINIMUM_GAP` in `slowplay/sp_constants.py`), the original A/B points are kept and a message is shown in the status bar instead of silently discarding the loop.
+
+#### How it works (for maintainers)
+
+SlowPlay has two timelines:
+
+* **pipeline time** – what GStreamer reports and what the player stores for `startPoint` / `endPoint` (nanoseconds). It advances in real time.
+* **song time** – the position in the original recording (seconds), independent of speed.
+
+All speed changes go through `slowPlayer.change_tempo()` (`slowplay/tempo_change.apply_tempo_change`). It reads the position and loop points in pipeline time, converts them to song time with the **old** tempo, converts back with the **new** tempo, writes `tempo` + both loop points, and performs exactly one seek. Unset (negative) loop points are left untouched; the converted start is clamped to `>= 0`, the end to `<= song duration`, and an interval shorter than `LOOP_MINIMUM_GAP` of pipeline time is rejected with a warning. The loop jump after a speed change always targets the converted `startPoint`.
+
 ### Export modified audio:
 
 It is possible to export modified songs by using the "Save as..." button. You can save your files either in mp3 or wav format, based on the extension of file to be saved. Currently saved audio files are in the format of 44.1K 16bit stereo. Mp3 are saved as constant bitrate 192k. Volume setting and metadata are ignored in the export operation.
+
+### Running the tests:
+
+The speed-change logic is covered by dependency-free tests (no GStreamer, no sound card) using an injectable fake player/pipeline:
+
+    python -m unittest discover -s tests -v
+
+To watch the song-time / pipeline-time conversion on a locally generated WAV, run:
+
+    python tests/demo_tempo_change.py
+
+It prints, for a normal change, unset loop points and a rejected out-of-range interval, the pipeline time and corresponding song time before and after the change.
 
 ### Optimized keyobard shortcuts:
 

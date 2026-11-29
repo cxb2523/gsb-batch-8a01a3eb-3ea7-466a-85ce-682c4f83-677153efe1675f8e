@@ -28,7 +28,11 @@ sys.path.insert(0, str(pathlib.Path(__file__).parent))
 
 from sp_constants import *
 import utils
-from player import slowPlayer
+from player import slowPlayer, GstBackend
+# Minimum loop gap expressed in *pipeline* time.  The song-control routine
+# polls in real/pipeline time, so this bound is tempo-independent and matches
+# the check performed by player.change_tempo().
+from tempo_change import MIN_LOOP_GAP_PIPELINE
 import filedialogs
 from appsettings import *
 import recentdialog
@@ -61,7 +65,10 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.wm_iconphoto(True, PhotoImage(file=f"{resources_dir}/Icona-32.png"))
 
         # Instanciate the GStreamer player
-        self.player = slowPlayer(args.sink)
+        # The GUI owns the player object, so the slowPlayer constructor must
+        # not consult it (it may set ``tempo`` while starting up); a later
+        # ``set_speed`` syncs the GStreamer tempo property.
+        self.player = slowPlayer(backend = GstBackend(args.sink))
         self.player.updateInterval = UPDATE_INTERVAL
 
         # set style and theme
@@ -717,45 +724,72 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                 self.statusBarMessage(_("Loop disabled"), timeout=1000)
             self.swtLoopEnabled.deselect()
 
+    # Formats a loop point (pipeline time) as song time for the labels.
+    # Unset (negative) points are shown as "---".
+    def formatLoopTime(self, loopPoint):
+        secs = self.player.song_time(loopPoint)
+        if(secs is None or secs < 0):
+            return("---")
+
+        return(f"{dt.timedelta(seconds=floor(secs))}.{utils.get_fractional(secs, 3):03d}")
+
+    # Re-draws the loop slider range, its A/B handles and the labels from the
+    # player state.  Everything is derived from the current tempo, so the
+    # widgets can be refreshed atomically after a speed change and never show
+    # a mix of old/new song times.
+    def refreshLoopDisplay(self):
+        # May be called before the loop widgets exist (e.g. from the initial
+        # speedChanged during __init__).
+        if(not hasattr(self, "sldLoop")):
+            return
+
+        duration = self.player.query_duration()
+        if(duration is not None and duration > 0):
+            self.sldLoop.configure(from_ = 0, to = duration, require_redraw=True)
+
+        start = self.player.startPoint
+        end = self.player.endPoint
+        if(start is not None and start >= 0 and end is not None and end >= 0):
+            self.sldLoop.set((start, end))
+
+        self.lblLoopStart.configure(text = self.formatLoopTime(start))
+        self.lblLoopEnd.configure(text = self.formatLoopTime(end))
+
     # Sets loop start point
     def setLoopStart(self, loopPoint = 0):
         #print(f"Loopstart: {loopPoint}")
-        
+
         # Checks for overlapping points
-        if(self.player.endPoint > 0 and 
-           loopPoint >= (self.player.endPoint - self.player.pipeline_time(LOOP_MINIMUM_GAP))):
+        if(self.player.endPoint > 0 and
+           loopPoint >= (self.player.endPoint - MIN_LOOP_GAP_PIPELINE)):
             return(False)
 
         # set the start point
         self.player.startPoint = loopPoint
         self.sldLoop.set((loopPoint, self.player.endPoint))
-        secs = self.player.song_time(loopPoint)
-        if(secs is None):
-            secs = 0
-        self.lblLoopStart.configure(text = f"{dt.timedelta(seconds=floor(secs))}.{utils.get_fractional(secs, 3):03d}")
+        self.lblLoopStart.configure(text = self.formatLoopTime(loopPoint))
 
     # Sets loop end point
     def setLoopEnd(self, loopPoint = 0):
         #print(f"Loopend: {loopPoint}")
-        
+
         # Checks for overlapping points
-        if(self.player.startPoint >= 0 and 
-           loopPoint <= (self.player.startPoint + self.player.pipeline_time(LOOP_MINIMUM_GAP))):
+        if(self.player.startPoint >= 0 and
+           loopPoint <= (self.player.startPoint + MIN_LOOP_GAP_PIPELINE)):
             return(False)
 
         # set the end point
-        # Make sure the endpoint is at least LOOP_MINIMUM_GAP
+        # Make sure the endpoint is at least the minimum gap
         # from the end of song
         duration = self.player.query_duration()
         if(duration):
-            maxEndpoint = duration - self.player.pipeline_time(LOOP_MINIMUM_GAP)
+            maxEndpoint = duration - MIN_LOOP_GAP_PIPELINE
             if(loopPoint > maxEndpoint):
                 loopPoint = maxEndpoint
 
             self.player.endPoint = loopPoint
             self.sldLoop.set((self.player.startPoint, loopPoint))
-            secs = self.player.song_time(loopPoint)
-            self.lblLoopEnd.configure(text = f"{dt.timedelta(seconds=floor(secs))}.{utils.get_fractional(secs, 3):03d}")
+            self.lblLoopEnd.configure(text = self.formatLoopTime(loopPoint))
             return(loopPoint)
 
     # Move the loop start by shift milliseconds
@@ -849,12 +883,13 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                 self.stopPlaying()
         else:
             # If loop is enabled and playback is not within
-            # the loop range, it seeks the playback at loop start
-            #print(f"Position: {position} - Loopstart = {self.player.startPoint} - Loopend = {self.player.endPoint}")
-            #print(f"Distanza durata: {self.player.song_time(duration - position)} - Distanza looppoint: {self.player.song_time(self.player.endPoint - position)}")
-            if(position and (position < self.player.startPoint or 
-               position >= self.player.endPoint)):
-                self.player.seek_absolute(self.player.startPoint)
+            # the loop range, it seeks the playback at loop start.
+            # loop_jump_target() returns startPoint in the current tempo's
+            # pipeline time, so after a speed change the jump lands exactly on
+            # the converted start point.
+            jumpTarget = self.player.loop_jump_target(position)
+            if(jumpTarget is not None):
+                self.player.seek_absolute(jumpTarget)
 
         # Resets widget controls if it's not playing
         #if(self.lastPlayingState != self.player.isPlaying):
@@ -903,14 +938,13 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         if(self.player.endPoint != None and self.player.endPoint <= 0):
             duration = self.player.query_duration()
             if(duration != None and duration > 0):
-                actualEndloop = self.setLoopEnd(duration)
-                self.sldLoop.configure(to = actualEndloop, require_redraw=True)
+                self.setLoopEnd(duration)
+                self.refreshLoopDisplay()
 
         # Sets loop start point to 0 if it is not set
-        #if(self.player.startPoint != None and self.sldLoop._from_ != 0):
         if(self.player.startPoint < 0):
             self.setLoopStart(0)
-            self.sldLoop.configure(from_ = 0, require_redraw=True)
+            self.refreshLoopDisplay()
 
     # Display the metadata on the statusbar
     def displaySongMetadata(self):
@@ -953,10 +987,9 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         # percentage conversion to 1x
         # eg: 80% = 0.8
         newtempo = self.varSpeed.get() * 0.01
-        oldtempo = self.player.tempo
-        
+
         # Nothing to do here
-        if(newtempo == oldtempo):
+        if(newtempo == self.player.tempo):
             return
 
         # Save the current value on the recent files list
@@ -964,23 +997,17 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
 
         self.bValuesChanging = True
         try:
-            self.player.tempo = newtempo
-            curpos = self.player.songPosition
-            self.player.set_speed(self.player.tempo)
-            # hack to get gstreamer to calculate the position again
-            if(curpos):
-                self.player.seek_absolute(self.player.pipeline_time(curpos))
-            
-            # recalculate loop boundaries based on new tempo
-            newLoopStart = (self.player.startPoint * oldtempo) / newtempo
-            newLoopEnd = (self.player.endPoint * oldtempo) / newtempo
-            self.player.startPoint = newLoopStart
-            self.player.endPoint = newLoopEnd
+            # Atomic update: the player converts position and loop points from
+            # the old tempo's pipeline time into song time, back into the new
+            # tempo's pipeline time, writes tempo + both loop points and issues
+            # a single seek.  The widgets are refreshed afterwards from the
+            # resulting state only, so they never show an intermediate mix.
+            result = self.player.change_tempo(newtempo)
 
-            duration = self.player.query_duration()
-            if(duration is not None):
-                self.sldLoop.configure(to = duration)
-                self.sldLoop.set((self.player.startPoint, self.player.endPoint))
+            if(result is not None and result.warning):
+                self.statusBarMessage(result.warning)
+
+            self.refreshLoopDisplay()
         finally:
             self.bValuesChanging = False
 
