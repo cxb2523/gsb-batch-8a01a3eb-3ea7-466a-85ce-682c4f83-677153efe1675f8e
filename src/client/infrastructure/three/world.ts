@@ -19,6 +19,7 @@ import { Avatar, rand, type Goal } from './avatar.ts';
 import { mergeParts, takeParts } from './mergeStatics.ts';
 import { clearOf, findPath, nearestFree, passingPush } from './pathfinding.ts';
 import { isModalOpen } from './playerControls.ts';
+import { disposeSubtree } from './disposeTree.ts';
 import { buildItemMesh, codeTexture, screenOn, screenIdle, screenOff, screenHeld } from './furniture.ts';
 
 const PLAYER_SPEED = 2.6;
@@ -232,22 +233,28 @@ export class World {
 
   setOffice(office: Office) {
     const first = !this.office;
-    const sizeChanged = !first && (office.width !== this.office.width || office.depth !== this.office.depth);
+    const previous = this.office;
+    const sizeChanged = !first && (office.width !== previous.width || office.depth !== previous.depth);
+    // A different set of items (or a different floor) makes every spot and seat of the old layout meaningless
+    const layoutChanged = first || sizeChanged || JSON.stringify(office.items) !== JSON.stringify(previous.items);
     this.office = structuredClone(office);
     const { width: W, depth: D } = office;
     const oldRoot = this.root.position.clone();
     this.root.position.set(-W / 2, 0, -D / 2);
 
+    disposeSubtree(this.staticGroup);
     this.staticGroup.clear();
     // Floor: light tile with a fine grid
     const cv = document.createElement('canvas');
     cv.width = cv.height = 64;
-    const ctx = cv.getContext('2d')!;
-    ctx.fillStyle = office.floorColor;
-    ctx.fillRect(0, 0, 64, 64);
-    ctx.strokeStyle = 'rgba(15,23,42,0.07)';
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(0.75, 0.75, 62.5, 62.5);
+    const ctx = cv.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = office.floorColor;
+      ctx.fillRect(0, 0, 64, 64);
+      ctx.strokeStyle = 'rgba(15,23,42,0.07)';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(0.75, 0.75, 62.5, 62.5);
+    }
     const tex = new THREE.CanvasTexture(cv);
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
@@ -275,6 +282,8 @@ export class World {
     this.sun.shadow.camera.updateProjectionMatrix();
 
     this.rebuildItems();
+    // A rebuilt layout is a clean slate: old claims, goals and paths are dropped and everyone picks again
+    if (layoutChanged) this.resetOccupancy();
     if (first) {
       this.camera.position.set(m * 0.42, m * 0.72, m * 0.82);
       this.controls.target.set(0, 0, 0);
@@ -285,8 +294,6 @@ export class World {
       this.controls.target.add(shift);
     }
     for (const av of this.allAvatars()) {
-      av.goalKey = '';
-      av.idleGoal = null;
       if (av.x > W || av.z > D) av.group.position.set(W / 2, 0, D - 0.5);
       // When the layout changes, step out to the nearest free cell if inside an item/wall
       const cx = Math.floor(av.x), cz = Math.floor(av.z);
@@ -294,21 +301,70 @@ export class World {
         const free = nearestFree(this.grid, W, D, cx, cz);
         if (free) av.group.position.set(free[0] + 0.5, 0, free[1] + 0.5);
       }
-      av.path = [];
     }
     if (!this.player) this.spawnPlayer();
     this.setVisitors(this.visitorList);
   }
 
+  /**
+   * Forgets every spot, goal and path taken from the layout that is gone: nobody stays recorded on a sofa that no
+   * longer exists or on a seat someone else now holds. Working (or flagged) agents keep their desk: their next goal is
+   * read from the new layout by `decide`, and everyone else picks an idle spot again.
+   */
+  resetOccupancy() {
+    this.spotClaims.clear();
+    this.claimedPoints.clear();
+    this.contacts.clear();
+    for (const av of this.allAvatars()) this.forgetPlan(av);
+    for (const av of this.visitors.values()) {
+      av.goal = null;
+      av.goalKey = '';
+      av.path = [];
+      av.home = undefined; // their waiting spot came from the old layout; setVisitors gives them a new one
+      // Someone on the way out keeps leaving, but from the door of the layout that exists now
+      if (av.leaving) av.leaving = this.spotNear(this.office.width / 2, this.office.depth - 0.3, { key: 'leave' });
+    }
+    this.nearId = null;
+  }
+
+  /** Drops what an avatar had planned; the next `decide` reads the current layout. */
+  private forgetPlan(av: Avatar) {
+    av.goal = null;
+    av.goalKey = '';
+    av.idleGoal = null;
+    av.idleUntil = 0;
+    av.emojiShown = false;
+    av.visit = null;
+    av.errand = null;
+    av.running = false;
+    av.path = [];
+    av.spot = null;
+  }
+
+  /** Who holds which idle spot, as a copy (used by tests and diagnostics). */
+  occupancy() {
+    return { claims: new Map(this.spotClaims), points: new Map(this.claimedPoints) };
+  }
+
+  /** The merged meshes of the current furniture build, for diagnostics and tests. */
+  mergedGeometry() {
+    return [...this.mergedMeshes];
+  }
+
+  /** A GitHub visitor's avatar, by visitor id (diagnostics and tests). */
+  visitorAvatar(id: string) {
+    return this.visitors.get(id) ?? null;
+  }
+
   rebuildItems() {
     const { width: W, depth: D } = this.office;
-    // CSS2D labels stay in the DOM when the parent is removed; clean them up manually
-    this.itemGroup.traverse(o => o instanceof CSS2DObject && o.element.remove());
+    // Old labels, geometries, materials and textures go with the furniture; shared caches survive (disposeTree.ts)
+    disposeSubtree(this.itemGroup);
     this.itemGroup.clear();
     this.itemMeshes.clear();
+    this.mergedMeshes = [];
     this.grid = solidGrid(this.office.items, W, D);
     // Hundreds of small parts become one mesh per material: far fewer draw calls, and fewer again for each shadow pass
-    this.mergedMeshes.forEach(m => m.geometry.dispose());
     const parts: ReturnType<typeof takeParts>['parts'] = [];
     for (const item of this.office.items) {
       const mesh = buildItemMesh(item);

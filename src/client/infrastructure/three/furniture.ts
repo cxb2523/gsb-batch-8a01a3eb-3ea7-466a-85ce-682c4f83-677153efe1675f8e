@@ -3,6 +3,7 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { CATALOG, center, type OfficeItem } from '../../../shared/catalog.ts';
+import { markShared } from './resources.ts';
 
 // ---------------------------------------------------------------- materials
 
@@ -20,7 +21,7 @@ const PALETTE = {
 const matCache = new Map<string, THREE.MeshStandardMaterial>();
 function mat(color: string, opts: THREE.MeshStandardMaterialParameters = {}) {
   const key = color + JSON.stringify(opts);
-  if (!matCache.has(key)) matCache.set(key, new THREE.MeshStandardMaterial({ color, roughness: 0.62, metalness: 0, ...opts }));
+  if (!matCache.has(key)) matCache.set(key, markShared(new THREE.MeshStandardMaterial({ color, roughness: 0.62, metalness: 0, ...opts })));
   return matCache.get(key)!;
 }
 
@@ -28,11 +29,14 @@ const geoCache = new Map<string, RoundedBoxGeometry>();
 function rgeo(w: number, h: number, d: number, r: number) {
   r = Math.min(r, w / 2, h / 2, d / 2);
   const key = [w, h, d, r].map(v => v.toFixed(3)).join();
-  if (!geoCache.has(key)) geoCache.set(key, new RoundedBoxGeometry(w, h, d, r >= 0.08 ? 2 : 1, r));
+  if (!geoCache.has(key)) geoCache.set(key, markShared(new RoundedBoxGeometry(w, h, d, r >= 0.08 ? 2 : 1, r)));
   return geoCache.get(key)!;
 }
 
 type Color = string | THREE.Material;
+
+// Canvas drawing is skipped where there is no 2D context (a headless environment): the texture stays blank, the shape does not.
+const context2d = (cv: HTMLCanvasElement) => cv.getContext('2d') ?? null;
 
 function add(g: THREE.Object3D, geo: THREE.BufferGeometry, color: Color, x: number, y: number, z: number, opts?: THREE.MeshStandardMaterialParameters) {
   const m = new THREE.Mesh(geo, typeof color === 'string' ? mat(color, opts) : color);
@@ -52,31 +56,33 @@ export const codeTexture = (() => {
   const cv = document.createElement('canvas');
   cv.width = 128;
   cv.height = 256;
-  const ctx = cv.getContext('2d')!;
-  ctx.fillStyle = '#0f172a';
-  ctx.fillRect(0, 0, 128, 256);
-  const colors = ['#60a5fa', '#a78bfa', '#34d399', '#fbbf24', '#e2e8f0', '#f472b6'];
-  for (let y = 6; y < 256; y += 9) {
-    let x = 6 + ((Math.random() * 3) | 0) * 8;
-    while (x < 110 && Math.random() > 0.15) {
-      const w = 6 + Math.random() * 26;
-      ctx.fillStyle = colors[(Math.random() * colors.length) | 0];
-      ctx.globalAlpha = 0.85;
-      ctx.fillRect(x, y, Math.min(w, 122 - x), 4);
-      x += w + 4;
+  const ctx = context2d(cv);
+  if (ctx) {
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, 128, 256);
+    const colors = ['#60a5fa', '#a78bfa', '#34d399', '#fbbf24', '#e2e8f0', '#f472b6'];
+    for (let y = 6; y < 256; y += 9) {
+      let x = 6 + ((Math.random() * 3) | 0) * 8;
+      while (x < 110 && Math.random() > 0.15) {
+        const w = 6 + Math.random() * 26;
+        ctx.fillStyle = colors[(Math.random() * colors.length) | 0];
+        ctx.globalAlpha = 0.85;
+        ctx.fillRect(x, y, Math.min(w, 122 - x), 4);
+        x += w + 4;
+      }
     }
   }
   const t = new THREE.CanvasTexture(cv);
   t.colorSpace = THREE.SRGBColorSpace;
   t.wrapT = THREE.RepeatWrapping;
   t.repeat.set(1, 0.5);
-  return t;
+  return markShared(t);
 })();
-export const screenOn = new THREE.MeshBasicMaterial({ map: codeTexture, toneMapped: false });
-export const screenIdle = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.25, emissive: '#1d4ed8', emissiveIntensity: 0.08 });
-export const screenOff = new THREE.MeshStandardMaterial({ color: '#151a21', roughness: 0.25 });
+export const screenOn = markShared(new THREE.MeshBasicMaterial({ map: codeTexture, toneMapped: false }));
+export const screenIdle = markShared(new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.25, emissive: '#1d4ed8', emissiveIntensity: 0.08 }));
+export const screenOff = markShared(new THREE.MeshStandardMaterial({ color: '#151a21', roughness: 0.25 }));
 /** The owner has something waiting for the CEO. */
-export const screenHeld = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.25, emissive: '#f59e0b', emissiveIntensity: 0.55 });
+export const screenHeld = markShared(new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.25, emissive: '#f59e0b', emissiveIntensity: 0.55 }));
 
 // Mercedes three-pointed star inside a ring; in the XY plane, facing +z
 function mercedesStar(material: THREE.Material, R: number) {
@@ -200,17 +206,19 @@ const BUILDERS: Record<string, Builder> = {
     const cv = document.createElement('canvas');
     cv.width = item.w * 64;
     cv.height = item.d * 64;
-    const ctx = cv.getContext('2d')!;
-    ctx.fillStyle = '#c3c8d0';
-    ctx.fillRect(0, 0, cv.width, cv.height);
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 6;
-    ctx.strokeRect(10, 10, cv.width - 20, cv.height - 20);
-    ctx.fillStyle = 'rgba(255,255,255,0.9)';
-    ctx.font = '700 46px ui-sans-serif, -apple-system, sans-serif';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText('CEO', cv.width - 22, cv.height - 18);
+    const ctx = context2d(cv);
+    if (ctx) {
+      ctx.fillStyle = '#c3c8d0';
+      ctx.fillRect(0, 0, cv.width, cv.height);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 6;
+      ctx.strokeRect(10, 10, cv.width - 20, cv.height - 20);
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      ctx.font = '700 46px ui-sans-serif, -apple-system, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('CEO', cv.width - 22, cv.height - 18);
+    }
     const tex = new THREE.CanvasTexture(cv);
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 4;
@@ -386,15 +394,20 @@ const BUILDERS: Record<string, Builder> = {
     if (!item.label) return;
     const text = item.label.toLocaleUpperCase('tr-TR');
     const cv = document.createElement('canvas');
-    const ctx = cv.getContext('2d')!;
+    const ctx = context2d(cv);
     const font = '600 44px ui-monospace, "SF Mono", Menlo, monospace';
-    ctx.font = font;
-    cv.width = Math.ceil(ctx.measureText(text).width) + 16;
-    cv.height = 64;
-    ctx.font = font;
-    ctx.fillStyle = 'rgba(15,23,42,0.42)';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(text, 8, 34);
+    if (ctx) {
+      ctx.font = font;
+      cv.width = Math.ceil(ctx.measureText(text).width) + 16;
+      cv.height = 64;
+      ctx.font = font;
+      ctx.fillStyle = 'rgba(15,23,42,0.42)';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, 8, 34);
+    } else {
+      cv.width = Math.max(16, text.length * 24);
+      cv.height = 64;
+    }
     const tex = new THREE.CanvasTexture(cv);
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 4;

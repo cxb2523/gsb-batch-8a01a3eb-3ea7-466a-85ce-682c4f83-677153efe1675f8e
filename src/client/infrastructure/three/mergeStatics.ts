@@ -2,10 +2,12 @@
 // needs its own object stays as it is: screens, textured and see-through parts, anything holding a light or a label.
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { isSharedResource, markShared } from './resources.ts';
 
 interface Part { geometry: THREE.BufferGeometry; material: THREE.Material; castShadow: boolean; receiveShadow: boolean }
 
-const hitMaterial = new THREE.MeshBasicMaterial();
+// One material for every invisible click box; a rebuild may drop the boxes but must keep this
+const hitMaterial = markShared(new THREE.MeshBasicMaterial());
 
 /** An invisible box that takes clicks for parts that are gone (rays hit invisible meshes too). */
 function hitBox(box: THREE.Box3, itemId: unknown) {
@@ -33,7 +35,8 @@ function placed(mesh: THREE.Mesh) {
 /**
  * Takes the mergeable parts out of an item that is not attached to anything yet.
  * Returns them with the boxes that take the item's clicks from now on: one per thing with an id of its own inside it,
- * or else one for the item. An item that lost no parts needs none.
+ * or else one for the item. An item that lost no parts needs none. The merged parts are copied, so the originals are
+ * freed here — except the ones from the shared geometry cache, which later builds keep using.
  */
 export function takeParts(item: THREE.Object3D, kept: Set<THREE.Object3D> = new Set()) {
   item.updateMatrixWorld(true);
@@ -43,7 +46,7 @@ export function takeParts(item: THREE.Object3D, kept: Set<THREE.Object3D> = new 
   const meshes: THREE.Mesh[] = [];
   item.traverse(o => { if (mergeable(o, kept)) meshes.push(o); });
   const parts: Part[] = meshes.map(m => ({ geometry: placed(m), material: m.material as THREE.Material, castShadow: m.castShadow, receiveShadow: m.receiveShadow }));
-  meshes.forEach(m => m.removeFromParent());
+  meshes.forEach(m => { m.removeFromParent(); if (!isSharedResource(m.geometry)) m.geometry.dispose(); });
   const hits = parts.length ? boxes.filter(b => !b.box.isEmpty()).map(b => hitBox(b.box, b.id)) : [];
   return { parts, hits };
 }
