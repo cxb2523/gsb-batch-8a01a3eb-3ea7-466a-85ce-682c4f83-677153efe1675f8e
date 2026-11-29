@@ -2,6 +2,7 @@ let board;
 let balls = [];
 let particles = [];
 let sounds;
+let activeSounds = [];
 let mainSpritesheet;
 let logoSpritesheet;
 let sidebar;
@@ -90,9 +91,131 @@ function mousePressed() {
 
 function resetBoard() {
 
+    clearScene();
     board = new Board(9, 12, 16);
+
+}
+
+
+/**
+ * Removes everything that belongs to the current board: balls, particles and
+ * sounds. Both "reset board" and "load board" go through this, so the board
+ * can be replaced without ghosts of the previous layout lingering.
+ *
+ * Balls are taken off their current piece (onBallLeave) before the arrays are
+ * cleared, so pieces drop the ids of balls that are about to disappear instead
+ * of keeping them in processedBalls.
+ */
+function clearScene() {
+
+    for (let ball of balls) {
+        releaseBall(ball);
+    }
     balls = [];
+
     particles = [];
+
+    clearPieceBookkeeping();
+    stopAllSounds();
+
+}
+
+
+function releaseBall(ball) {
+
+    if (!ball) {
+        return;
+    }
+    try {
+        let piece = ball.contactedPiece;
+        if (piece && typeof piece.onBallLeave === 'function') {
+            piece.onBallLeave(ball);
+        }
+    } catch (error) {
+        // A single failing piece must not abort the rest of the cleanup.
+    }
+    ball.contactedPiece = null;
+    ball.die();
+
+}
+
+
+function clearPieceBookkeeping() {
+
+    if (!board || !board.pieces) {
+        return;
+    }
+    for (let piece of board.pieces) {
+        if (piece && Array.isArray(piece.processedBalls)) {
+            piece.processedBalls.length = 0;
+        }
+    }
+
+}
+
+
+/**
+ * Plays a sound and remembers it, so clearScene() can reliably stop sounds
+ * that keep playing after their ball has already left (e.g. SoundPiece).
+ */
+function playSound(sound) {
+
+    if (!sound) {
+        return;
+    }
+    // Keep the registry bounded: forget sounds that already finished.
+    activeSounds = activeSounds.filter(active => soundIsPlaying(active));
+    if (!activeSounds.includes(sound)) {
+        activeSounds.push(sound);
+    }
+    if (typeof sound.play === 'function') {
+        sound.play();
+    }
+
+}
+
+
+function stopAllSounds() {
+
+    let toStop = activeSounds;
+    activeSounds = [];
+
+    // Sweep every loaded file as well: a sound may have been started without
+    // playSound() registering it, or may still report itself as playing. Only
+    // touch sounds that are actually playing; stopping a stopped file is
+    // harmless, but skipping them keeps repeated resets quiet.
+    if (sounds) {
+        for (let instrument of Object.keys(sounds)) {
+            for (let sound of sounds[instrument]) {
+                if (!toStop.includes(sound) && soundIsPlaying(sound)) {
+                    toStop.push(sound);
+                }
+            }
+        }
+    }
+
+    for (let sound of toStop) {
+        if (sound && typeof sound.stop === 'function') {
+            try {
+                sound.stop();
+            } catch (error) {
+                // Stopping one sound must not prevent stopping the others.
+            }
+        }
+    }
+
+}
+
+
+function soundIsPlaying(sound) {
+
+    if (!sound) {
+        return false;
+    }
+    if (typeof sound.isPlaying === 'function') {
+        return sound.isPlaying();
+    }
+    return sound.isPlaying === true;
 
 }
 
@@ -173,7 +296,18 @@ function saveBoard() {
 }
 
 function loadBoard() {
-    board.initFromRepresentation(prompt('Enter code:'));
+
+    let code = prompt('Enter code:');
+    clearScene();
+
+    // Invalid or empty codes fall back to the default layout instead of
+    // leaving a half-filled board behind.
+    if (!board.initFromRepresentation(code)) {
+        if (!board.initFromRepresentation(Board.defaultBoard)) {
+            board.initPieces();
+        }
+    }
+
 }
 
 function zoomIn() {

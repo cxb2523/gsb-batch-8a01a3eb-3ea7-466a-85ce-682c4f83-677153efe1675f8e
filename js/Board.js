@@ -17,6 +17,7 @@ class Board {
     }
 
     initPieces() {
+        this.pieces = [];
         for (let row = 0; row < this.rows; row++) {
             for (let col = 0; col < this.cols; col++) {
                 this.addPieceRowCol(new EmptyPiece(), row, col);
@@ -63,70 +64,133 @@ class Board {
         return repr;
     }
 
+    /**
+     * Replaces the board's pieces with the layout described by repr.
+     *
+     * The representation is parsed into a temporary list first, so a malformed
+     * code can never leave the board half-filled: on failure the current
+     * layout is kept untouched and false is returned.
+     */
     initFromRepresentation(repr) {
-        if (!repr || trim(repr) === '') {
-            return;
+        let pieces;
+        try {
+            pieces = Board.parseRepresentation(repr, this.rows, this.cols);
+        } catch (error) {
+            pieces = null;
         }
 
-        try {
-            this.pieces = [];
-            let i = 0;
-            for (let row = 0; row < this.rows; row++) {
-                for (let col = 0; col < this.cols; col++) {
-                    let piece;
-                    let orientation;
-                    let instrument;
-                    let char = repr[i];
-                    if (!char) {
-                        piece = new EmptyPiece();
-                    } else {
-                        switch (char) {
-                            case EmptyPiece.code:
-                                piece = new EmptyPiece();
-                                i++;
-                                break;
-                            case CrossJunctionPiece.code:
-                                piece = new CrossJunctionPiece();
-                                i++;
-                                break;
-                            case CurvePiece.code:
-                                orientation = int(repr[i + 1]) ?? 0;
-                                piece = new CurvePiece(orientation);
-                                i += 2;
-                                break;
-                            case EndPiece.code:
-                                orientation = int(repr[i + 1]) ?? 0;
-                                piece = new EndPiece(orientation);
-                                i += 2;
-                                break;
-                            case GeneratorPiece.code:
-                                orientation = int(repr[i + 1]) ?? 0;
-                                piece = new GeneratorPiece(orientation);
-                                i += 2;
-                                break;
-                            case JunctionPiece.code:
-                                orientation = int(repr[i + 1]) ?? 0;
-                                piece = new JunctionPiece(orientation);
-                                i += 2;
-                                break;
-                            case StraightPiece.code:
-                                orientation = int(repr[i + 1]) ?? 0;
-                                piece = new StraightPiece(orientation);
-                                i += 2;
-                                break;
-                            case SoundPiece.code:
-                                instrument = int(repr[i + 1]) ?? 0;
-                                piece = new SoundPiece(instrument);
-                                i += 2;
-                                break;
-                        }
-                    }
-                    this.addPieceRowCol(piece, row, col);
-                }
-            }
-        } catch (error) {
-            this.initPieces();
+        if (!pieces) {
+            return false;
         }
+
+        this.pieces = pieces;
+        this.positionPieces();
+        return true;
+    }
+
+    positionPieces() {
+        for (let row = 0; row < this.rows; row++) {
+            for (let col = 0; col < this.cols; col++) {
+                let piece = this.pieces[row * this.cols + col];
+                piece.pos.x = col * this.cellSize;
+                piece.pos.y = row * this.cellSize;
+            }
+        }
+    }
+
+    static parseRepresentation(repr, rows, cols) {
+        if (typeof repr !== 'string' || repr.trim() === '') {
+            return null;
+        }
+
+        let pieces = [];
+        let i = 0;
+        let cellCount = rows * cols;
+
+        for (let cell = 0; cell < cellCount; cell++) {
+            let char = repr[i];
+            let piece;
+
+            switch (char) {
+                case undefined:
+                    // A shorter code simply leaves the remaining cells empty.
+                    piece = new EmptyPiece();
+                    break;
+                case EmptyPiece.code:
+                    piece = new EmptyPiece();
+                    i++;
+                    break;
+                case CrossJunctionPiece.code:
+                    piece = new CrossJunctionPiece();
+                    i++;
+                    break;
+                case CurvePiece.code:
+                    let curveOrientation = Board.parseDigit(repr[i + 1], 0, 3);
+                    if (curveOrientation === null) {
+                        return null;
+                    }
+                    piece = new CurvePiece(curveOrientation);
+                    i += 2;
+                    break;
+                case EndPiece.code:
+                    let endOrientation = Board.parseDigit(repr[i + 1], 0, 3);
+                    if (endOrientation === null) {
+                        return null;
+                    }
+                    piece = new EndPiece(endOrientation);
+                    i += 2;
+                    break;
+                case GeneratorPiece.code:
+                    let generatorOrientation = Board.parseDigit(repr[i + 1], 0, 3);
+                    if (generatorOrientation === null) {
+                        return null;
+                    }
+                    piece = new GeneratorPiece(generatorOrientation);
+                    i += 2;
+                    break;
+                case JunctionPiece.code:
+                    let junctionOrientation = Board.parseDigit(repr[i + 1], 0, 3);
+                    if (junctionOrientation === null) {
+                        return null;
+                    }
+                    piece = new JunctionPiece(junctionOrientation);
+                    i += 2;
+                    break;
+                case StraightPiece.code:
+                    let straightOrientation = Board.parseDigit(repr[i + 1], 0, 3);
+                    if (straightOrientation === null) {
+                        return null;
+                    }
+                    piece = new StraightPiece(straightOrientation);
+                    i += 2;
+                    break;
+                case SoundPiece.code:
+                    let instrument = Board.parseDigit(repr[i + 1], 0, 4);
+                    if (instrument === null) {
+                        return null;
+                    }
+                    piece = new SoundPiece(instrument);
+                    i += 2;
+                    break;
+                default:
+                    return null;
+            }
+
+            pieces.push(piece);
+        }
+
+        return pieces;
+    }
+
+    static parseDigit(char, min, max) {
+        if (typeof char !== 'string' || !/^[0-9]$/.test(char)) {
+            return null;
+        }
+        let value = Number(char);
+        if (value < min || value > max) {
+            return null;
+        }
+        return value;
     }
 
 }
