@@ -4,6 +4,7 @@ import { LifeObject } from "../objects/life-object.js";
 import { ShieldObject } from "../objects/shield-object.js";
 import { PlayerStates } from "../objects/player-states.js";
 import { PhysicsUtils } from "../utils/physics-utils.js";
+import { Config } from "../configs/game-config.js";
 
 export class PhysicsService {
   constructor() {
@@ -85,29 +86,35 @@ export class PhysicsService {
   }
 
   handleLifeObjectCollision(player, lifeObject) {
-    player.amountOfLives += 1;
+    // Defensive clamp: a life can never push total lives above the cap even
+    // if the spawn-time invariant was somehow violated.
+    if (player.amountOfLives < Config.maxAmountOfLives) {
+      player.amountOfLives += 1;
+    }
 
-    this.gameService.removeGameObject(lifeObject, this.gameService.lifeObjects);
-    this.gameService.removeGameObject(
-      lifeObject,
-      this.gameService.allGameObjects
-    );
+    // A consumed pickup must disappear from both the global object list and
+    // its category list, so it can never be rendered or collided with again.
+    this.gameService.removeLifeObject(lifeObject);
   }
 
   handleShieldObjectCollison(player, shieldObject) {
-    this.gameService.shieldAvailable = false;
+    this.gameService.removeShieldObject(shieldObject);
 
     player.handleShieldTimer();
     player.changeStateToProtected(player);
-
-    this.gameService.removeGameObject(
-      shieldObject,
-      this.gameService.allGameObjects
-    );
   }
 
   handlePlayerPhysics(player, gameObjects) {
-    for (let gameObject of gameObjects) {
+    // Iterate over a snapshot: collision handlers splice the live arrays, and
+    // mutating an array during for-of iteration would skip objects or process
+    // already-removed ones.
+    const snapshot = [...gameObjects];
+
+    for (let gameObject of snapshot) {
+      if (!gameObjects.includes(gameObject)) {
+        continue;
+      }
+
       if (!PhysicsUtils.areObjectsColliding(player, gameObject)) continue;
 
       if (gameObject instanceof LifeObject) {
@@ -126,16 +133,27 @@ export class PhysicsService {
 
       if (player.amountOfLives < 1) {
         this.gameService.endGame();
+        return;
       }
 
-      this.gameService.removeGameObject(
-        gameObject,
-        this.gameService.allGameObjects
-      );
+      // Player hit an enemy ball: drop it from both the global and the
+      // category lists so a destroyed ball never updates or renders again.
+      if (gameObject instanceof Ball) {
+        this.gameService.removeBall(gameObject);
+      } else {
+        this.gameService.removeGameObject(
+          gameObject,
+          this.gameService.allGameObjects
+        );
+      }
     }
   }
 
   processPhysics(gameObjects) {
+    if (!this.gameService.gameOngoing) {
+      return;
+    }
+
     for (let gameObject of gameObjects) {
       if (gameObject instanceof Player) {
         this.handlePlayerPhysics(this.gameService.player, gameObjects);

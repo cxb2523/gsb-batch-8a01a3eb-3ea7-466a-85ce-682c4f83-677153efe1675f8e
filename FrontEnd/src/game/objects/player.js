@@ -21,9 +21,10 @@ export class Player extends GameObject {
     this.fillColor = fillColor;
     this.state = PlayerStates.DEFAULT;
 
-    this.shieldTimeLeft = (Math.PI * 2).toFixed(2);
-    this.shieldTimerInterval;
-    this.gameService;
+    this.shieldTimeLeft = Math.PI * 2;
+    this.shieldTimerInterval = undefined;
+    this.shieldResetTimeout = undefined;
+    this.shieldEndTimeout = undefined;
   }
 
   setGameService(gameService) {
@@ -36,24 +37,62 @@ export class Player extends GameObject {
       this.strokeColor = "#359be9";
       this.fillColor = "#359be9";
 
-      setTimeout(() => {
-        this.state = PlayerStates.DEFAULT;
-        this.fillColor = Config.defaultFillColor;
-        this.gameService.createShieldWithDelay();
+      const generation = this.gameService.generation;
+
+      this.shieldEndTimeout = setTimeout(() => {
+        this.shieldEndTimeout = undefined;
         clearInterval(this.shieldTimerInterval);
+        this.shieldTimerInterval = undefined;
+        this.resetShieldVisualState();
+
+        // A timer from a previous game must never affect the new game.
+        if (
+          this.gameService &&
+          this.gameService.gameOngoing &&
+          this.gameService.generation === generation
+        ) {
+          this.gameService.createShieldWithDelay();
+        }
       }, Config.shieldDuration);
     }
   }
 
   handleShieldTimer() {
+    this.clearShieldTimers();
+
     let self = this;
     this.shieldTimerInterval = setInterval(function () {
       self.shieldTimeLeft = self.shieldTimeLeft - 0.2129;
     }, 100);
 
-    setTimeout(() => {
-      this.shieldTimeLeft = (Math.PI * 2).toFixed(2);
-    }, 3010);
+    this.shieldResetTimeout = setTimeout(() => {
+      this.shieldResetTimeout = undefined;
+      this.shieldTimeLeft = Math.PI * 2;
+    }, Config.shieldDuration + 10);
+  }
+
+  resetShieldVisualState() {
+    this.state = PlayerStates.DEFAULT;
+    this.strokeColor = Config.defaultStrokeColor;
+    this.fillColor = Config.defaultFillColor;
+    this.shieldTimeLeft = Math.PI * 2;
+  }
+
+  // Stops every timer created while a shield was active. Safe to call
+  // repeatedly and safe when no shield timers exist (fresh player / restart).
+  clearShieldTimers() {
+    clearInterval(this.shieldTimerInterval);
+    clearTimeout(this.shieldResetTimeout);
+    clearTimeout(this.shieldEndTimeout);
+
+    this.shieldTimerInterval = undefined;
+    this.shieldResetTimeout = undefined;
+    this.shieldEndTimeout = undefined;
+
+    this.state = PlayerStates.DEFAULT;
+    this.strokeColor = Config.defaultStrokeColor;
+    this.fillColor = Config.defaultFillColor;
+    this.shieldTimeLeft = Math.PI * 2;
   }
 
   isEqual(otherObject) {

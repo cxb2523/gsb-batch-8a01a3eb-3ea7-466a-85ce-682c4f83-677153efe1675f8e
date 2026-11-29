@@ -10,6 +10,7 @@ export class GameService {
   constructor(physicsService, rendererService) {
     this.physicsService = physicsService;
     this.rendererService = rendererService;
+    this.generation = 0;
     this.init();
   }
 
@@ -23,20 +24,26 @@ export class GameService {
   init() {
     this.handleDependencyInjections();
 
+    // Bumped on every (re)initialization. Callbacks scheduled by a previous
+    // game capture their generation and refuse to touch a newer game.
+    this.generation += 1;
+
     this.gameOngoing = true;
-    this.player;
+    this.player = undefined;
     this.shieldAvailable = false;
     this.allGameObjects = [];
     this.lifeObjects = [];
+    this.shieldObjects = [];
     this.balls = [];
     this.points = 0;
-    this.lifeIndicator;
-    this.gameInitTimeStamp;
-    this.lastTimeBallsAdded;
-    this.loseMessage;
+    this.lifeIndicator = undefined;
+    this.gameInitTimeStamp = undefined;
+    this.lastTimeBallsAdded = undefined;
+    this.loseMessage = undefined;
 
-    this.lifeObjectsInterval;
-    this.physicsAndPointsInterval;
+    this.lifeObjectsInterval = undefined;
+    this.physicsAndPointsInterval = undefined;
+    this.shieldSpawnTimeout = undefined;
   }
 
   setUpCanvas(canvas, ctx) {
@@ -136,21 +143,25 @@ export class GameService {
   }
 
   createLifeObjectsPeriodically() {
-    let self = this;
-    this.lifeObjectsInterval = setInterval(function () {
-      let playerHasMaxAmountOfLives =
-        self.lifeObjects.length >=
-        Config.maxAmountOfLives - self.player.amountOfLives;
+    const generation = this.generation;
 
-      if (playerHasMaxAmountOfLives) {
+    this.lifeObjectsInterval = setInterval(() => {
+      if (!this.gameOngoing || generation !== this.generation || !this.player) {
         return;
       }
-      let maxNeededAmount =
-        Config.maxAmountOfLives -
-        self.player.amountOfLives -
-        self.lifeObjects.length;
 
-      let amountToCreate = Math.min(2, maxNeededAmount);
+      // Pending pickups may never push total lives above the cap:
+      // lives + pending pickups <= maxAmountOfLives.
+      const maxNeededAmount =
+        Config.maxAmountOfLives -
+        this.player.amountOfLives -
+        this.lifeObjects.length;
+
+      if (maxNeededAmount <= 0) {
+        return;
+      }
+
+      const amountToCreate = Math.min(2, maxNeededAmount);
 
       for (let i = 0; i < amountToCreate; i++) {
         let x = GameUtils.getRandomInt(10, window.innerWidth);
@@ -162,50 +173,114 @@ export class GameService {
           svgString: Config.lifeSvg,
         });
 
-        self.allGameObjects.push(lifeObject);
-        self.lifeObjects.push(lifeObject);
+        this.allGameObjects.push(lifeObject);
+        this.lifeObjects.push(lifeObject);
       }
     }, 3000);
   }
 
-  createShieldWithDelay() {
-    setTimeout(() => {
-      if (!this.shieldAvailable) {
-        let x = GameUtils.getRandomInt(20, window.innerWidth - 40);
-        let y = GameUtils.getRandomInt(20, window.innerHeight - 40);
-        let shieldObject = new ShieldObject({
-          x: x,
-          y: y,
-          svgString: Config.shieldSvg,
-        });
-        this.allGameObjects.push(shieldObject);
-        this.shieldAvailable = true;
+  // Schedules a shield pickup to appear after the given delay.
+  // Re-scheduling cancels any pending spawn so there is at most one shield
+  // (on field or pending) at any time.
+  createShieldWithDelay(delay = Config.shieldAppereanceDelay) {
+    const generation = this.generation;
+
+    clearTimeout(this.shieldSpawnTimeout);
+    this.shieldSpawnTimeout = setTimeout(() => {
+      this.shieldSpawnTimeout = undefined;
+
+      if (!this.gameOngoing || generation !== this.generation) {
+        return;
       }
-    }, Config.shieldAppereanceDelay);
+
+      this.spawnShieldPickup();
+    }, delay);
+  }
+
+  spawnShieldPickup() {
+    if (
+      !this.gameOngoing ||
+      this.shieldAvailable ||
+      this.shieldObjects.length > 0
+    ) {
+      return;
+    }
+
+    let x = GameUtils.getRandomInt(20, window.innerWidth - 40);
+    let y = GameUtils.getRandomInt(20, window.innerHeight - 40);
+    let shieldObject = new ShieldObject({
+      x: x,
+      y: y,
+      svgString: Config.shieldSvg,
+    });
+
+    this.allGameObjects.push(shieldObject);
+    this.shieldObjects.push(shieldObject);
+    this.shieldAvailable = true;
   }
 
   removeGameObject(gameObject, gameObjectsArray) {
     let index = gameObjectsArray.indexOf(gameObject);
+    if (index === -1) {
+      return;
+    }
     gameObjectsArray.splice(index, 1);
   }
 
-  clearIntervals() {
-    clearInterval(this.lifeObjectsInterval);
-    clearInterval(this.physicsAndPointsInterval);
+  removeLifeObject(lifeObject) {
+    this.removeGameObject(lifeObject, this.lifeObjects);
+    this.removeGameObject(lifeObject, this.allGameObjects);
   }
 
+  removeShieldObject(shieldObject) {
+    this.removeGameObject(shieldObject, this.shieldObjects);
+    this.removeGameObject(shieldObject, this.allGameObjects);
+    this.shieldAvailable = false;
+  }
+
+  removeBall(ball) {
+    this.removeGameObject(ball, this.balls);
+    this.removeGameObject(ball, this.allGameObjects);
+  }
+
+  teardownTimers() {
+    clearInterval(this.lifeObjectsInterval);
+    clearInterval(this.physicsAndPointsInterval);
+    clearTimeout(this.shieldSpawnTimeout);
+
+    this.lifeObjectsInterval = undefined;
+    this.physicsAndPointsInterval = undefined;
+    this.shieldSpawnTimeout = undefined;
+  }
+
+  // Full reset used before starting a new game on the same instance:
+  // stops every timer (including the player's shield timers), drops every
+  // leftover pickup and restores the no-shield / zero-points state.
   restoreDefaultState() {
-    if (!this.gameOngoing) {
-      this.allGameObjects = [];
-      this.lifeObjects = [];
-      this.points = 0;
-      this.gameOngoing = true;
+    this.teardownTimers();
+
+    if (this.player) {
+      this.player.clearShieldTimers();
     }
+
+    this.allGameObjects = [];
+    this.lifeObjects = [];
+    this.shieldObjects = [];
+    this.balls = [];
+    this.points = 0;
+    this.shieldAvailable = false;
+    this.lifeIndicator = undefined;
+    this.loseMessage = undefined;
+    this.gameOngoing = true;
   }
 
   endGame() {
-    this.clearIntervals();
-    this.restoreDefaultState();
+    this.teardownTimers();
+
+    if (this.player) {
+      this.player.clearShieldTimers();
+    }
+
     this.gameOngoing = false;
     this.loseMessage = `LOL, only ${Math.ceil(this.points)} points?`;
   }
