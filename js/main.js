@@ -278,8 +278,8 @@ const aiExplanationSummary = document.getElementById('ai-explanation-summary');
 const aiExplanationDetails = document.getElementById('ai-explanation-details');
 const aiExplanationStats = document.getElementById('ai-explanation-stats');
 
-presentation = new PresentationController({ render: () => renderGame() });
 const audio = new AudioController();
+presentation = new PresentationController({ render: () => renderGame(), audio });
 const audioMuteBtn = document.getElementById('audio-mute-btn');
 const audioVolume = document.getElementById('audio-volume');
 function syncAudioControls() {
@@ -578,16 +578,17 @@ function processSuccessfulGrowth(newNode, owner, beforeActionSnapshot, action) {
         matchTracker?.recordCombat(combatEvent, combat);
         showCombatExplanation(combatEvent);
         showFeedback(combatEvent.title, 'warning', 2600);
-        audio.play('combat');
+        // Combat, destroy and freeze cues for the animated path are owned by
+        // the combat presentation session so they are released together on
+        // cancel/pause/load/new-match and cannot outlive their animation.
 
         const finishCombat = () => {
             game.deleteNodes(nodesToDelete);
             matchTracker?.syncAfterMutation(game);
             dyingNodes = [];
-            if (nodesToDelete.length > 0) audio.play('destroy');
             if (freezeTargetId) {
                 const targetNode = game.getNode(freezeTargetId);
-                if (targetNode) { targetNode.isFrozen = true; audio.play('freeze'); }
+                if (targetNode) targetNode.isFrozen = true;
             }
             isAnimating = false;
             const redRoots = game.getPlayerRootNodes('red');
@@ -756,7 +757,7 @@ function updateUndoControls() {
 }
 
 function updateUI() {
-    if (pauseBtn) { pauseBtn.textContent = isPaused ? '继续' : '暂停'; pauseBtn.disabled = gamePhase !== 'playing' || game.isGameOver || isAnimating || isAIThinking; }
+    if (pauseBtn) { pauseBtn.textContent = isPaused ? '继续' : '暂停'; pauseBtn.disabled = gamePhase !== 'playing' || game.isGameOver || isAIThinking; }
     if (restartBtn) restartBtn.disabled = isAnimating || isAIThinking;
     if (menuBtn) menuBtn.disabled = isAnimating || isAIThinking;
     if (redNodeCount) redNodeCount.textContent = String(game.getAliveNodesByOwner('red').length);
@@ -1854,7 +1855,10 @@ document.getElementById('gameCanvas').addEventListener('click', (e) => {
 });
 
 pauseBtn.addEventListener('click', () => {
-    if (gamePhase !== 'playing' || game.isGameOver || isAnimating || isAIThinking) return;
+    if (gamePhase !== 'playing' || game.isGameOver || isAIThinking) return;
+    // Pausing during a combat presentation releases the whole session: the
+    // in-flight animation and its sounds are cancelled before the game halts.
+    if (isAnimating) presentation.cancel();
     isPaused = !isPaused;
     audio.play(isPaused ? 'pause' : 'resume');
     selectedNodeId = null; updateUI(); renderGame();

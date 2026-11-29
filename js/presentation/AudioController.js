@@ -24,7 +24,9 @@ export class AudioController {
         this.muted = false;
         this.volume = 0.32;
         this.destroyed = false;
-        this.activeOscillators = new Set();
+        // Each voice keeps its oscillator together with its envelope gain so a
+        // stop can cancel the already-scheduled envelope automation as well.
+        this.activeVoices = new Set();
     }
 
     async unlock() {
@@ -70,8 +72,11 @@ export class AudioController {
     }
 
     play(name) {
+        // A destroyed controller must stay inert: no new oscillators, envelopes
+        // or gain automation may be scheduled against the closed audio context.
+        if (this.destroyed) return false;
         const preset = SOUND_PRESETS[name];
-        if (!preset || this.destroyed || this.muted || this.volume <= 0 || !this.context ||
+        if (!preset || this.muted || this.volume <= 0 || !this.context ||
             this.context.state !== 'running' || !this.masterGain) return false;
         const now = this.context.currentTime || 0;
         try {
@@ -85,10 +90,11 @@ export class AudioController {
                 envelope.gain.exponentialRampToValueAtTime(0.0001, now + note.offset + note.duration);
                 oscillator.connect(envelope);
                 envelope.connect(this.masterGain);
-                this.activeOscillators.add(oscillator);
-                oscillator.onended = () => this.activeOscillators.delete(oscillator);
+                const voice = { oscillator, envelope, stopTime: now + note.offset + note.duration + 0.01 };
+                this.activeVoices.add(voice);
+                oscillator.onended = () => this.activeVoices.delete(voice);
                 oscillator.start(now + note.offset);
-                oscillator.stop(now + note.offset + note.duration + 0.01);
+                oscillator.stop(voice.stopTime);
             }
             return true;
         } catch {
@@ -97,10 +103,38 @@ export class AudioController {
     }
 
     stopAll() {
-        for (const oscillator of this.activeOscillators) {
-            try { oscillator.stop(); } catch { /* An oscillator may already have stopped. */ }
+        for (const voice of this.activeVoices) {
+            try {
+                // Cancel the envelope ramps first, then force the gain to zero so
+                // a released voice cannot keep sounding through its old schedule.
+                const gain = voice.envelope?.gain;
+                if (gain && typeof gain.cancelScheduledValues === 'function' && this.context) {
+                    const currentTime = this.context.currentTime || 0;
+                    gain.cancelScheduledValues(currentTime);
+                    if (typeof gain.setValueAtTime === 'function') gain.setValueAtTime(0.0001, currentTime);
+                }
+                voice.oscillator.onended = null;
+                voice.oscillator.stop();
+            } catch { /* An oscillator may already have stopped. */ }
         }
-        this.activeOscillators.clear();
+        this.activeVoices.clear();
+        this.#resetMasterGainAutomation();
+    }
+
+    #resetMasterGainAutomation() {
+        if (!this.masterGain || !this.context) return;
+        const gain = this.masterGain.gain;
+        if (gain && typeof gain.cancelScheduledValues === 'function') {
+            try {
+                const currentTime = this.context.currentTime || 0;
+                gain.cancelScheduledValues(currentTime);
+                if (typeof gain.setValueAtTime === 'function') {
+                    gain.setValueAtTime(this.muted ? 0 : this.volume, currentTime);
+                } else {
+                    gain.value = this.muted ? 0 : this.volume;
+                }
+            } catch { /* Restoring the baseline gain is best-effort. */ }
+        }
     }
 
     destroy() {
