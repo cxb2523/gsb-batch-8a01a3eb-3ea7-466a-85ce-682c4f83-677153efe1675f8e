@@ -106,12 +106,11 @@ export class TileRenderer {
     const quat = new THREE.Quaternion();
     const scale = new THREE.Vector3();
     const color = new THREE.Color();
-    this.waterIndices = [];
 
     this.grid.forEach((x, y) => {
       this.updateTileInstance(mesh, this.grid.index(x, y), matrix, pos, quat, scale, color);
-      if (this.grid.get(x, y) === TILE_TYPES.WATER) this.waterIndices.push(this.grid.index(x, y));
     });
+    this.waterIndices = this.collectWaterIndices();
 
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
@@ -193,13 +192,32 @@ export class TileRenderer {
    * rebuilding every tile, line, and the whole terrain mesh. Updates the
    * hidden slab instances and base colors for the changed tiles plus their
    * neighbours (AO and corner heights blend neighbours), patches the
-   * terrain geometry in place, refreshes the hover surface heights, and
-   * rebuilds the water surface / overlay only when they can have changed.
+   * terrain geometry in place, then makes the derived layers authoritative
+   * for the patched grid: the water surface is rebuilt whenever the set of
+   * water tiles differs from the previous one (added, removed, or both in
+   * the same batch), and an active coverage overlay is refreshed with the
+   * latest coverage data supplied here. This is the single authority for a
+   * delta — nothing else has to re-apply the overlay afterwards.
+   *
+   * An empty change list is a true no-op: the terrain mesh, water surface,
+   * and overlay are left untouched.
+   *
    * A full replaceGrid is still the right call for a new world (reset).
+   *
+   * @param overlayResources Latest coverage arrays for the patched grid.
+   *   When omitted, the last known coverage is reused (the overlay still
+   *   follows the terrain patch); when null, the overlay is removed.
    */
-  patchTiles(grid: SpatialGrid, changedTileIndices: number[]): void {
+  patchTiles(
+    grid: SpatialGrid,
+    changedTileIndices: number[],
+    overlayResources?: OverlayResources | null,
+  ): void {
     this.grid = grid;
+    // Nothing changed: leave the terrain, water surface, and overlay exactly
+    // as they are (including the stored coverage — the frame is frozen).
     if (changedTileIndices.length === 0) return;
+    if (overlayResources !== undefined) this.overlayResources = overlayResources;
     const { width } = grid;
 
     // Affected tiles: changed + 8 neighbours (AO and corner heights blend).
@@ -224,18 +242,14 @@ export class TileRenderer {
     for (const idx of affected) {
       this.updateTileInstance(this.tilesMesh, idx, matrix, pos, quat, scale, color);
     }
-    // The water surface only changes when a water tile appeared or
-    // disappeared. The grid is already patched, so "was water" is read from
-    // the pre-patch water index list, "is water" from the patched grid.
-    let waterChanged = false;
-    for (const idx of changedTileIndices) {
-      const x = idx % width;
-      const y = Math.floor(idx / width);
-      if (grid.get(x, y) === TILE_TYPES.WATER || this.waterIndices.includes(idx)) {
-        waterChanged = true;
-        break;
-      }
-    }
+    // The water surface follows the patched grid exactly: recompute the
+    // water set and rebuild only when it differs from the current one. The
+    // grid is already patched, this.waterIndices still holds the pre-patch
+    // set, so this catches additions, removals, and both in one batch.
+    const nextWaterIndices = this.collectWaterIndices();
+    const waterChanged =
+      nextWaterIndices.length !== this.waterIndices.length ||
+      nextWaterIndices.some((idx, i) => idx !== this.waterIndices[i]);
     this.tilesMesh.instanceMatrix.needsUpdate = true;
     if (this.tilesMesh.instanceColor) this.tilesMesh.instanceColor.needsUpdate = true;
 
@@ -256,18 +270,24 @@ export class TileRenderer {
       }
     }
 
-    // Water surface only when a water tile appeared or disappeared.
-    if (waterChanged) {
-      this.waterIndices = [];
-      grid.forEach((x, y, type) => {
-        if (type === TILE_TYPES.WATER) this.waterIndices.push(grid.index(x, y));
-      });
-      this.buildWaterSurface();
-    }
+    this.waterIndices = nextWaterIndices;
+    if (waterChanged) this.buildWaterSurface();
 
-    // The overlay (if active) is rebuilt by the App's overlay effect, which
-    // runs with the patched resources after this patch — rebuilding it here
-    // would clone the terrain twice with stale coverage data.
+    // An active overlay follows the patch in place: it is cloned from the
+    // (already patched) terrain geometry and coloured with the latest
+    // coverage, so one delta leaves terrain, water, and coverage consistent.
+    if (this.overlayMode !== 'none' && this.terrainMesh) {
+      this.rebuildOverlay(this.overlayMode, this.overlayResources);
+    }
+  }
+
+  /** Water tile indices in grid order — the sole source for the water surface. */
+  private collectWaterIndices(): number[] {
+    const indices: number[] = [];
+    this.grid.forEach((x, y, type) => {
+      if (type === TILE_TYPES.WATER) indices.push(this.grid.index(x, y));
+    });
+    return indices;
   }
 
   /** Translucent animated surface layer over deep water. */

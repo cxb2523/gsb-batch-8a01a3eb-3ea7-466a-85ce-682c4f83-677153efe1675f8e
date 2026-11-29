@@ -281,23 +281,31 @@ export class CityScene {
   /**
    * Incrementally update the scene for a few changed tiles (a world:delta),
    * instead of rebuilding the whole mesh. The terrain surface is patched
-   * in place; the built environment and population choreography are
-   * rebuilt (cheap — a few ms — and they need the new grid for paths and
-   * counts). `damagedTileIndices` are the changed tiles that went from a
-   * built type to grass; when a disaster kind is given, the FX plays at
-   * their centroid, exactly as replaceGrid does for a full sync.
+   * in place; the water surface and the active coverage overlay are
+   * refreshed from the patched grid as part of the same call. The built
+   * environment and population choreography are rebuilt (cheap — a few ms —
+   * and they need the new grid for paths and counts). `damagedTileIndices`
+   * are the changed tiles that went from a built type to grass; when a
+   * disaster kind is given, the FX plays at their centroid, exactly as
+   * replaceGrid does for a full sync.
+   *
+   * `resources` is the latest coverage data for the patched grid; it is
+   * handed to the renderer so the active overlay reflects this delta
+   * immediately instead of waiting for an external rebuild. Omit it to keep
+   * the last known coverage; pass null to drop the overlay.
    */
   patchGrid(
     grid: SpatialGrid,
     changedTileIndices: number[],
     disasterKind?: DisasterKind,
     damagedTileIndices?: number[],
+    resources?: OverlayResources | null,
   ): void {
     this.grid = grid;
     // The terrain surface changed under the pointer — force a hover
     // re-raycast next frame so the outline re-seats on the new surface.
     this.lastHoverPointer.set(-2, -2);
-    this.tileRenderer.patchTiles(grid, changedTileIndices);
+    this.tileRenderer.patchTiles(grid, changedTileIndices, resources);
     this.selection = null;
     this.callbacks.onSelection?.(null);
 

@@ -113,7 +113,7 @@ export default function App() {
         pendingDisasterRef.current = '';
         setPendingDisaster('');
       }
-      sceneRef.current?.patchGrid(grid, changed, kind || undefined, damaged.length > 0 ? damaged : undefined);
+      sceneRef.current?.patchGrid(grid, changed, kind || undefined, damaged.length > 0 ? damaged : undefined, resources);
       // Same grid object, new stats — the HUD re-renders, the replaceGrid
       // effect does not (the grid identity never changed).
       setServerWorld((prev) =>
