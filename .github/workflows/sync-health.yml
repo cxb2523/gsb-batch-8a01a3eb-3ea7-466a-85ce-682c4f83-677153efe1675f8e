@@ -1,0 +1,129 @@
+name: sync-health
+
+# Daily, 01:43 UTC = 09:43 in Beijing. Deliberately not on the hour: GitHub's
+# scheduler queues hardest at :00 of every hour (and worst around 00:00 UTC),
+# where a run can start 20-30 minutes late or be dropped. :43 with an odd hour
+# lands in a quiet slot; the job itself takes about a minute.
+#
+# Daily rather than weekly because a static build freezes whatever it saw: a
+# weekly sync left the tower count up to seven days behind the list, which read
+# as "the numbers are wrong".
+on:
+  schedule:
+    - cron: "43 1 * * *"
+  # Also run when this pipeline itself changes, so the first deploy already has
+  # data and a fix gets exercised immediately. Data commits below do not match
+  # these paths, so there is no loop.
+  push:
+    paths:
+      - "scripts/sync-health.mjs"
+      - "scripts/sync-health.test.mjs"
+      - ".github/workflows/sync-health.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-health
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    # a stalled fetch or a hung install should not hold a runner for the six-hour
+    # default; the job normally finishes in about two minutes
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      # Pulls the csv mirror and the status api into data/, then rebuilds the
+      # committed snapshot. If either fetch or any health-data validation fails,
+      # the run stops before anything is written or committed. There is no
+      # csv-only fallback: the last successful commit keeps serving the site.
+      - name: Pull the csv and the status api
+        run: node scripts/sync-health.mjs
+
+      - name: Rebuild the city data
+        run: node scripts/build-blogs.mjs
+
+      # Runs after the rebuild so the layout is measured against the new
+      # snapshot, not yesterday's: a list that grew past what the disc holds, or
+      # a spike in dead blogs, shows up here rather than in the deployed picture.
+      - name: Test the layout and the sync guards
+        run: npm test
+
+      # Everything above can pass while the site itself no longer compiles —
+      # a field the layout reads could go missing, and the deploy would break
+      # the morning after. Build the real thing before committing: a failure
+      # here stops the job, so nothing is pushed and nothing is deployed.
+      - name: Build the site
+        run: npm run build:ci
+
+      - name: Commit the snapshot
+        id: commit
+        run: |
+          # Both files are byte-stable when nothing changed: build-blogs keeps
+          # the old generatedAt when the payload is identical. So an empty
+          # porcelain here means "no new facts", and committing would only
+          # trigger a pointless rebuild.
+          if [ -z "$(git status --porcelain data/blogs-original.csv data/health.json src/data/blogs.json)" ]; then
+            echo "no new data — skipping commit"
+            exit 0
+          fi
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+          git config user.name "blog-city-bot"
+          git config user.email "blog-city-bot@users.noreply.github.com"
+          git add data/blogs-original.csv data/health.json src/data/blogs.json
+          git commit -m "chore(data): sync the list and the status"
+          git push
+
+      # Push already triggers Cloudflare Pages by webhook. This is a belt-and-
+      # braces trigger in case a delivery gets dropped; skipped when the secret
+      # is not configured. The empty check lives in the shell rather than in the
+      # `if:` because a step's own `env:` is not guaranteed to be in the `env`
+      # context by the time its `if:` is evaluated — the guard would have read
+      # an empty string and skipped the trigger on every run.
+      - name: Trigger the Pages build
+        if: steps.commit.outputs.pushed == 'true'
+        env:
+          CF_DEPLOY_HOOK: ${{ secrets.CF_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$CF_DEPLOY_HOOK" ]; then
+            echo "no hook configured — the push webhook is the only trigger"
+            exit 0
+          fi
+          # The push already kicked Pages by webhook. A hook that does not answer
+          # is a fallback failing, not a sync failing — the data is published by
+          # this point, and turning that into a red run would file an issue
+          # claiming the city is a day behind when it is not.
+          curl -fsS -X POST "$CF_DEPLOY_HOOK" > /dev/null ||
+            echo "::warning::the Pages deploy hook did not answer"
+
+      # A daily job that fails quietly looks exactly like a daily job that found
+      # nothing new — and the city quietly ages in the meantime, because `fresh`
+      # is computed from the snapshot time. Leave a mark where somebody looks:
+      # one issue, reused through comments, so a bad week is not seven titles.
+      - name: Report a failed sync
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          existing=$(gh issue list --state open --limit 1 \
+            --search "sync-health failed in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "sync-health failed" \
+              --body "The daily sync stopped before it could publish, so the city is still serving the last good snapshot. Run: $RUN_URL"
+          fi
