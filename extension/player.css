@@ -1,0 +1,294 @@
+.player-box {
+  position: fixed;
+  bottom: 20px;
+  right: 100px;
+  background: #222;
+  color: white;
+  padding: 0;
+  border-radius: 8px;
+  box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+  z-index: 9999;
+  display: none;
+  align-items: center;
+  gap: 8px;
+  user-select: none;
+  flex-wrap: nowrap;
+  width: 520px;
+  height: 60px;
+  min-width: 300px;
+  min-height: 40px;
+  box-sizing: border-box;
+  flex-direction: row;
+  flex-shrink: 0;
+  flex-grow: 0;
+}
+
+.drag-handle {
+  width: 20px;
+  height: 100%;
+  cursor: grab;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding-left: 2px;
+  user-select: none;
+}
+
+.drag-handle .drag-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background-color: white;
+  opacity: 0.7;
+  margin-left: 4px;
+}
+
+.drag-handle.dragging {
+  cursor: grabbing;
+}
+
+.volume-container {
+  width: 6px;
+  height: 80%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  cursor: pointer;
+  margin: 0 4px;
+  position: relative;
+}
+
+.volume-bar {
+  width: 100%;
+  height: 100%;
+  background: #555;
+  border-radius: 3px;
+  position: relative;
+  flex-grow: 1;
+  overflow: hidden;
+}
+
+.volume-level {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  background: #ff8c00;
+  border-radius: 3px;
+  transition: height 0.1s, background 0.2s;
+}
+
+.resize-corner {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  cursor: se-resize;
+}
+
+.resize-corner .drag-dot {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background-color: white;
+  opacity: 0.7;
+}
+
+.resize-corner .dot-corner {
+  right: 2px;
+  bottom: 2px;
+}
+
+.resize-corner .dot-above {
+  right: 2px;
+  bottom: 8px;
+}
+
+.resize-corner .dot-left {
+  right: 8px;
+  bottom: 2px;
+}
+
+.resize-corner.resizing {
+  cursor: se-resize;
+}
+
+.waveform-container {
+  width: calc(100% - 70px);
+  height: 100%;
+  user-select: text;
+  position: relative;
+  transition: opacity 0.3s ease;
+}
+
+.wavesurfer-time {
+  position: absolute;
+  bottom: 0px;
+  font-size: 10px;
+  color: white;
+  background: #222;
+  border-radius: 3px;
+  pointer-events: none;
+  z-index: 10;
+}
+
+.wavesurfer-time.current {
+  left: 0px;
+  text-align: left;
+}
+
+.wavesurfer-time.duration {
+  right: 0px;
+  text-align: right;
+}
+
+.wavesurfer-loading {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 24px;
+  height: 24px;
+  border: 3px solid #ff8c00;
+  border-top: 3px solid transparent;
+  border-radius: 50%;
+  animation: spin 1s linear infinite;
+  z-index: 10;
+}
+
+@keyframes spin {
+  0% { transform: translate(-50%, -50%) rotate(0deg); }
+  100% { transform: translate(-50%, -50%) rotate(360deg); }
+}
+
+.wavesurfer-error {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  max-width: 90%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  background: #ff4d4d;
+  color: white;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  padding: 10px;
+  border-radius: 8px;
+  z-index: 11;
+  text-align: center;
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}
+
+.controls {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  padding: 0 4px;
+  margin-right: 20px;
+}
+
+.play-pause-btn,
+.speed-btn {
+  background: transparent;
+  border: none;
+  color: white;
+  cursor: pointer;
+  clip-path: circle(50% at 50% 50%);
+  padding: 3px;
+  width: 30px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: bold;
+  outline: none;
+}
+
+.play-pause-btn img {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+
+.play-pause-btn:hover,
+.play-pause-btn:focus-visible,
+.speed-btn:hover,
+.speed-btn:focus-visible {
+  background-color: rgba(255, 255, 255, 0.1);
+  border-radius: 50%;
+  transition: background-color 0.2s ease;
+  outline: none;
+}
+
+.speed-menu {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  display: none;
+  background: #222;
+  border-radius: 4px;
+  padding: 4px;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+  z-index: 10000;
+  flex-direction: row;
+  gap: 4px;
+}
+
+.speed-menu.above {
+  bottom: 100%;
+  margin-bottom: 4px;
+}
+
+.speed-menu.below {
+  top: 100%;
+  margin-top: 4px;
+}
+
+.speed-option {
+  padding: 4px 8px;
+  border-radius: 2px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.speed-option:hover {
+  background: #333;
+}
+
+.speed-option.selected {
+  color: #ff8c00;
+}
+
+.close-btn {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  z-index: 10;
+  width: 14px;
+  height: 14px;
+}
+
+.close-btn img {
+  width: 14px;
+  height: 14px;
+  display: block;
+}

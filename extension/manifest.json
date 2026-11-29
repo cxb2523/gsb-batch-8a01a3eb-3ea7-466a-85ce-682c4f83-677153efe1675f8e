@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "Sheetify - Google Sheet Audio Player",
+  "version": "1.1.4",
+  "default_locale": "en",
+  "description": "Play audio directly from links in Google Sheets.",
+  "author": "Dan",
+  "icons": {
+    "128": "img/icon.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "128": "img/icon.png"
+    }
+  },
+  "permissions": ["storage"],
+  "content_scripts": [
+    {
+      "matches": ["https://docs.google.com/spreadsheets/*"],
+      "js": ["lib/wavesurfer.js", "content.js"],
+      "css": ["player.css"],
+      "run_at": "document_end"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["img/player/*.svg"],
+      "matches": ["<all_urls>"]
+    }
+  ]
+}
