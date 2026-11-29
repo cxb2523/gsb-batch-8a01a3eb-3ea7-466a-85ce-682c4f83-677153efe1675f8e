@@ -1415,15 +1415,30 @@
         let liveCountdownAnimationId = null;
         let liveCountdownStartValue = 0;
         let liveCountdownStartTime = 0;
+        let liveCountdownSession = 0; // which session owns the countdown animation
+        let endSessionTimeoutId = null; // pending "audiobook finished" return
 
-        // NEW: Advanced auto-speed state object
-        let autoSpeedSettings = {
+        // --- Playback session lifecycle ---
+        // A "session" is everything that belongs to exactly one opened book:
+        // its timers, its countdown animation, its audio source and every object
+        // URL created while loading it. Starting a new session tears the old one
+        // down completely so nothing can leak across books.
+        let sessionPlayerStarted = false;   // a playable session is live (safe to save)
+        let loadGeneration = 0;             // bumped for every file-load attempt; stale loads are dropped
+        let sessionGeneration = 0;          // bumped whenever a session starts/ends; invalidates old callbacks
+        let sessionObjectUrls = new Set();  // object URLs owned by the live session
+        let activeLoadContext = null;       // the in-flight load attempt, if any
+
+        const createDefaultAutoSpeedSettings = () => ({
             isActive: false,
             intervalMins: 10,
             increment: 0.10,
             isWave: false,
             waveCounter: 0 // 0, 1 are increases; 2 is a decrease
-        };
+        });
+
+        // Advanced auto-speed state object (belongs to the current session)
+        let autoSpeedSettings = createDefaultAutoSpeedSettings();
 
         const SPEED_MIN = 0.5,
             SPEED_MAX = 16.0,
@@ -1457,8 +1472,8 @@
             dom.forwardBtn.addEventListener('click', () => seekRelative(15));
             dom.prevBtn.addEventListener('click', playPrevious);
             dom.nextBtn.addEventListener('click', playNext);
-            dom.speedDownBtn.addEventListener('click', () => changeSpeed(-SPEED_INCREMENT_MANUAL));
-            dom.speedUpBtn.addEventListener('click', () => changeSpeed(SPEED_INCREMENT_MANUAL));
+            dom.speedDownBtn.addEventListener('click', () => applyManualSpeedChange(-SPEED_INCREMENT_MANUAL));
+            dom.speedUpBtn.addEventListener('click', () => applyManualSpeedChange(SPEED_INCREMENT_MANUAL));
             dom.autoSpeedBtn.addEventListener('click', openAutoSpeedModal);
             dom.progressBar.addEventListener('input', setSeek);
             dom.progressBar.addEventListener('mousemove', updateProgressTooltip);
@@ -1503,18 +1518,16 @@
 
 
             audio.onplay = () => {
+                if (!sessionPlayerStarted) return;
                 dom.playPauseBtn.innerHTML = pauseIcon;
                 if (autoSpeedSettings.isActive) startAutoSpeed();
-                updateTotalTimeInfo(); 
+                updateTotalTimeInfo();
             };
             audio.onpause = () => {
                 dom.playPauseBtn.innerHTML = playIcon;
                 saveState();
                 stopAutoSpeed();
-                if (liveCountdownAnimationId) {
-                    cancelAnimationFrame(liveCountdownAnimationId);
-                    liveCountdownAnimationId = null;
-                }
+                cancelCountdownAnimation();
             };
             window.addEventListener('beforeunload', saveState);
 
@@ -1553,10 +1566,13 @@
                 return;
             }
 
-            const firstFile = files[0];
-            const isZipFile = files.length === 1 && firstFile.name.endsWith('.zip');
-            const isM4BFile = files.length === 1 && firstFile.name.endsWith('.m4b');
-            const areAudioFiles = Array.from(files).every(f => f.type.startsWith('audio/'));
+            // Snapshot the FileList first: ending the session clears the file
+            // input, and `files` is a live reference whose contents would empty.
+            const bookFiles = Array.from(files);
+            const firstFile = bookFiles[0];
+            const isZipFile = bookFiles.length === 1 && firstFile.name.endsWith('.zip');
+            const isM4BFile = bookFiles.length === 1 && firstFile.name.endsWith('.m4b');
+            const areAudioFiles = bookFiles.every(f => f.type.startsWith('audio/'));
 
             if (!isZipFile && !areAudioFiles && !isM4BFile) {
                 showNotification('Please upload audio files, a single .zip or a .m4b file.', 'error');
@@ -1564,54 +1580,94 @@
                 return;
             }
 
+            // Opening a book always starts from a clean slate: the previous
+            // session (timers, animation, audio source, object URLs) is fully
+            // ended before a single new file is read. Its last progress is
+            // flushed first so a drag-drop switch does not lose the old book's
+            // position (the flush is a no-op when there is no live session).
+            saveState();
+            endSession();
+
+            // Each load attempt gets its own identity and URL bucket. Any
+            // attempt that loses the race is dropped at the next checkpoint and
+            // has its URLs revoked without touching the winning session.
+            const context = { id: loadGeneration, urls: new Set(), cancelled: false };
+            activeLoadContext = context;
+            const isStale = () => context.cancelled || context.id !== loadGeneration;
+
             dom.loader.style.display = 'block';
             dom.uploadDropZone.style.display = 'none';
             dom.historySection.style.display = 'none';
 
             try {
                 let extractedFiles = [];
+                let nextTitle = overallBookTitle;
+                let nextArtwork = null;
+                let nextPlaylist = [];
+                let nextIsSingleM4B = false;
+
                 if (isZipFile) {
-                    overallBookTitle = firstFile.name.replace(/\.zip$/i, "");
-                    extractedFiles = await unzipFile(firstFile);
+                    nextTitle = firstFile.name.replace(/\.zip$/i, "");
+                    extractedFiles = await unzipFile(firstFile, context);
                 } else {
-                    extractedFiles = Array.from(files).map(file => ({
+                    extractedFiles = bookFiles.map(file => ({
                         name: file.name,
-                        url: URL.createObjectURL(file),
+                        url: createSessionObjectUrl(file, context),
                         blob: file
                     }));
                 }
-                
+                if (isStale()) { discardLoadContext(context); return; }
+
                 if (extractedFiles.length === 0) throw new Error('No supported audio files found.');
-                
+
                 const firstProcessedFile = await processFile(extractedFiles[0]);
-                overallBookTitle = firstProcessedFile.tags?.album || firstProcessedFile.title;
-                overallBookArtwork = firstProcessedFile.artwork || null;
-                
+                if (isStale()) { discardLoadContext(context); return; }
+                nextTitle = firstProcessedFile.tags?.album || firstProcessedFile.title;
+                nextArtwork = firstProcessedFile.artwork || null;
+
                 // M4B Chapter Handling
                 if (isM4BFile && firstProcessedFile.chapters?.length > 0) {
-                    isSingleM4B = true;
-                    playlistFiles = firstProcessedFile.chapters.map(chap => ({
+                    nextIsSingleM4B = true;
+                    nextPlaylist = firstProcessedFile.chapters.map(chap => ({
                         title: chap.title,
                         startTime: chap.startTime,
                         url: firstProcessedFile.url,
-                        artwork: overallBookArtwork,
+                        artwork: nextArtwork,
                     }));
                 } else {
-                    isSingleM4B = false;
-                    playlistFiles = await Promise.all(extractedFiles.map(processFile));
-                    playlistFiles.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
-                    
-                    const firstFileWithTags = playlistFiles.find(f => f.tags && f.tags.album);
-                    if (firstFileWithTags) overallBookTitle = firstFileWithTags.tags.album;
-                    else if (playlistFiles.length > 1 && !isZipFile) overallBookTitle = "Collection";
-                    else overallBookTitle = playlistFiles[0].title;
+                    nextIsSingleM4B = false;
+                    nextPlaylist = await Promise.all(extractedFiles.map(processFile));
+                    if (isStale()) { discardLoadContext(context); return; }
+                    nextPlaylist.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
 
-                    const firstFileWithArtwork = playlistFiles.find(f => f.artwork);
-                    overallBookArtwork = firstFileWithArtwork ? firstFileWithArtwork.artwork : null;
+                    const firstFileWithTags = nextPlaylist.find(f => f.tags && f.tags.album);
+                    if (firstFileWithTags) nextTitle = firstFileWithTags.tags.album;
+                    else if (nextPlaylist.length > 1 && !isZipFile) nextTitle = "Collection";
+                    else nextTitle = nextPlaylist[0].title;
+
+                    const firstFileWithArtwork = nextPlaylist.find(f => f.artwork);
+                    nextArtwork = firstFileWithArtwork ? firstFileWithArtwork.artwork : null;
                 }
 
+                const nextBookId = await generateBookId(bookFiles, nextTitle);
+                if (isStale()) { discardLoadContext(context); return; }
 
-                currentBookId = await generateBookId(files, overallBookTitle);
+                // Commit the load to the player only once it is still current.
+                playlistFiles = nextPlaylist;
+                overallBookTitle = nextTitle;
+                overallBookArtwork = nextArtwork;
+                isSingleM4B = nextIsSingleM4B;
+                currentBookId = nextBookId;
+
+                // From here on this attempt owns the player; its URLs become the
+                // session's URLs and are revoked when this book is closed.
+                adoptActiveLoadContext();
+                // A bookshelf selection only applies to the book it was made for;
+                // if the user picked different files it is stale.
+                if (pendingBookIdFromHistory && pendingBookIdFromHistory !== currentBookId) {
+                    pendingBookIdFromHistory = null;
+                }
+
                 const savedState = getSavedState(currentBookId);
 
                 if (pendingBookIdFromHistory && pendingBookIdFromHistory === currentBookId) {
@@ -1623,6 +1679,8 @@
                     startPlayer({ autoplay: true });
                 }
             } catch (error) {
+                if (isStale()) { discardLoadContext(context); return; }
+                discardLoadContext(context);
                 console.error("File handling error:", error);
                 showNotification(`Error: ${error.message}`, 'error');
                 resetToUploadView();
@@ -1637,6 +1695,12 @@
         };
 
         async function startPlayer(initialState = {}) {
+            // New session identity: any async work from a previous session that
+            // resumes after this point sees a different generation and bails out.
+            const token = ++sessionGeneration;
+            sessionPlayerStarted = true;
+            adoptActiveLoadContext();
+
             dom.uploadSection.classList.remove('visible');
             dom.playerSection.classList.add('visible');
             dom.loader.style.display = 'none';
@@ -1651,29 +1715,33 @@
             if (isSingleM4B) {
                 // For M4B, duration is of the whole file.
                 audio.addEventListener('loadedmetadata', () => {
-                   totalPlaylistDuration = audio.duration;
-                   updateTotalTimeInfo();
-                }, {once: true});
+                    if (token !== sessionGeneration) return;
+                    totalPlaylistDuration = audio.duration;
+                    updateTotalTimeInfo();
+                }, { once: true });
             } else {
-                await calculateTotalDuration();
+                await calculateTotalDuration(token);
+                if (token !== sessionGeneration) return;
             }
-            
+
             // Restore state
             audio.playbackRate = initialState.speed || 1.0;
             audio.volume = initialState.volume !== undefined ? initialState.volume : 1.0;
             audio.muted = initialState.muted || false;
-            
-            // Restore new auto-speed settings or use defaults
+
+            // Restore auto-speed settings. When a new book starts, endSession
+            // has already reset this object (waveCounter = 0); resuming the same
+            // book merges its saved values, including the saved waveCounter.
             autoSpeedSettings = {
-                ...autoSpeedSettings, // keep defaults
+                ...autoSpeedSettings, // keep session defaults
                 ...(initialState.autoSpeedSettings || {}) // override with saved
             };
-            
+
             const shouldAutoplay = initialState.wasPlaying || initialState.autoplay || false;
             const initialTime = initialState.time || (isSingleM4B ? playlistFiles[0].startTime : 0);
-            
-            loadTrack(initialState.trackIndex || 0, initialTime, shouldAutoplay);
-            
+
+            loadTrack(initialState.trackIndex || 0, initialTime, shouldAutoplay, token);
+
             updateAndSaveHistory({
                 id: currentBookId,
                 title: overallBookTitle,
@@ -1686,35 +1754,110 @@
 
         function goBackToUpload() {
             saveState();
-            resetPlayerState();
+            endSession();
+            pendingBookIdFromHistory = null;
             resetToUploadView();
             renderHistory();
         }
 
-        function resetPlayerState() {
-            clearInterval(saveInterval);
-            saveInterval = null;
-            stopAutoSpeed();
-            if (liveCountdownAnimationId) {
+        // --- SESSION LIFECYCLE -------------------------------------------------
+        function createSessionObjectUrl(blob, context) {
+            const url = URL.createObjectURL(blob);
+            if (context) context.urls.add(url);
+            return url;
+        }
+
+        function revokeObjectUrls(urls) {
+            urls.forEach(url => {
+                try { URL.revokeObjectURL(url); } catch (e) { /* already gone */ }
+            });
+            urls.clear();
+        }
+
+        // Drop a load attempt that never became the live session. Every URL the
+        // attempt created is revoked here — including URLs registered after the
+        // attempt had already been superseded — unless that Set was adopted by
+        // the live session (in which case endSession owns it).
+        function discardLoadContext(context) {
+            context.cancelled = true;
+            if (activeLoadContext === context) activeLoadContext = null;
+            if (sessionObjectUrls !== context.urls) revokeObjectUrls(context.urls);
+        }
+
+        // Promote the loading context's URLs to the live session so they are
+        // revoked with the session. The Set is moved, never copied, so no URL
+        // can be handed to two owners and revoked twice.
+        function adoptActiveLoadContext() {
+            if (activeLoadContext && activeLoadContext.id === loadGeneration) {
+                sessionObjectUrls = activeLoadContext.urls;
+                activeLoadContext = null;
+            }
+        }
+
+        function cancelCountdownAnimation() {
+            if (liveCountdownAnimationId !== null) {
                 cancelAnimationFrame(liveCountdownAnimationId);
                 liveCountdownAnimationId = null;
             }
-            audio.pause();
-            audio.src = '';
-            playlistFiles.forEach(file => { if (file.url && !isSingleM4B) URL.revokeObjectURL(file.url); });
-            playlistFiles = [];
+        }
+
+        // Fully ends the current playback session. Everything a book owns is
+        // released here: save timer, auto-speed timer, countdown animation,
+        // pending end-of-book navigation, audio source and all object URLs
+        // (regular audio, zip-extracted blobs and the single M4B file alike).
+        function endSession() {
+            // Invalidate in-flight loads and async callbacks from this session.
+            loadGeneration++;
+            sessionGeneration++;
+
+            // The save timer must be gone before anything else so no late tick
+            // can write this book's state over the next one.
+            if (saveInterval) {
+                clearInterval(saveInterval);
+                saveInterval = null;
+            }
+            stopAutoSpeed();
+            cancelCountdownAnimation();
+
+            if (endSessionTimeoutId) {
+                clearTimeout(endSessionTimeoutId);
+                endSessionTimeoutId = null;
+            }
+
+            // Clear session identity before touching the media element so the
+            // resulting pause event cannot persist stale state.
+            const hadPendingLoad = activeLoadContext;
+            sessionPlayerStarted = false;
             currentBookId = null;
-            pendingBookIdFromHistory = null;
+
+            // Any prompt belonging to the old book is meaningless now.
+            dom.resumeModal.classList.remove('visible');
+            dom.historyLoadModal.classList.remove('visible');
+
+            if (hadPendingLoad) {
+                hadPendingLoad.cancelled = true;
+                activeLoadContext = null;
+                revokeObjectUrls(hadPendingLoad.urls);
+            }
+
+            audio.pause();
+            audio.removeAttribute('src');
+            try { audio.load(); } catch (e) { /* best effort */ }
+
+            revokeObjectUrls(sessionObjectUrls);
+            sessionObjectUrls = new Set();
+
+            playlistFiles = [];
             overallBookArtwork = null;
             overallBookTitle = 'Untitled Audiobook';
             totalPlaylistDuration = 0;
             isSingleM4B = false;
+            currentTrackIndex = 0;
+            autoSpeedSettings = createDefaultAutoSpeedSettings();
+
             dom.playlistEl.innerHTML = '';
             dom.totalTimeInfo.textContent = '';
-            currentTrackIndex = 0;
             dom.fileInput.value = '';
-            // Reset auto-speed to default
-            autoSpeedSettings = { isActive: false, intervalMins: 10, increment: 0.10, isWave: false, waveCounter: 0 };
         }
 
         function resetToUploadView() {
@@ -1726,7 +1869,8 @@
             dom.playPauseBtn.innerHTML = playIcon;
         }
 
-        function loadTrack(index, startTime = 0, autoplay = false) {
+        function loadTrack(index, startTime = 0, autoplay = false, token = sessionGeneration) {
+            if (token !== sessionGeneration) return;
             if (index < 0 || index >= playlistFiles.length) return;
 
             currentTrackIndex = index;
@@ -1738,14 +1882,16 @@
             updatePlaylistUI();
 
             const desiredSpeed = audio.playbackRate;
-            
+
             const canplayHandler = () => {
+                // A late canplay from a replaced session must not touch the new one.
+                if (token !== sessionGeneration) return;
                 audio.playbackRate = desiredSpeed;
 
                 updateSpeedUI();
                 updateVolumeUI();
                 updateTotalTimeInfo();
-                
+
                 if (autoplay) {
                     audio.play().catch(e => {
                         console.warn("Playback was prevented by the browser.", e);
@@ -1753,7 +1899,7 @@
                     });
                 }
             };
-            
+
             if (isSingleM4B) {
                 audio.currentTime = startTime || track.startTime;
                 canplayHandler();
@@ -1774,7 +1920,11 @@
         }
 
         function saveState() {
-            if (!currentBookId || isNaN(audio.currentTime)) return;
+            // Only a live session with a real playable source may persist. This
+            // guard is what stops a paused/ended old session from writing over
+            // the next book after a switch.
+            if (!sessionPlayerStarted || !currentBookId) return;
+            if (!audio.src || isNaN(audio.currentTime)) return;
             const state = {
                 trackIndex: currentTrackIndex,
                 time: audio.currentTime,
@@ -1804,7 +1954,7 @@
             } catch (e) { return null; }
         }
 
-        function unzipFile(file) {
+        function unzipFile(file, context) {
             return new Promise(async (resolve, reject) => {
                 try {
                     const zipReader = new zip.ZipReader(new zip.BlobReader(file));
@@ -1815,7 +1965,9 @@
                         if (/\.(mp3|wav|ogg|m4a|flac|m4b)$/i.test(entry.filename)) {
                             const blob = await entry.getData(new zip.BlobWriter());
                             const name = entry.filename.split('/').pop();
-                            audioFiles.push({ name, url: URL.createObjectURL(blob), blob });
+                            // Register the URL with the load context immediately so it
+                            // is revoked even if this load is abandoned mid-way.
+                            audioFiles.push({ name, url: createSessionObjectUrl(blob, context), blob });
                         }
                     }
                     await zipReader.close();
@@ -1864,9 +2016,13 @@
         };
 
         const seekRelative = (seconds) => audio.currentTime = Math.max(0, Math.min(audio.duration, audio.currentTime + seconds));
-        const playPrevious = () => loadTrack((currentTrackIndex - 1 + playlistFiles.length) % playlistFiles.length, 0, true);
-        
+        const playPrevious = () => {
+            if (!playlistFiles.length) return;
+            loadTrack((currentTrackIndex - 1 + playlistFiles.length) % playlistFiles.length, 0, true);
+        };
+
         const playNext = () => {
+            if (!playlistFiles.length) return;
             if(currentTrackIndex >= playlistFiles.length -1) {
                 handleAudioEnded();
                 return;
@@ -1875,9 +2031,18 @@
         };
 
         const handleAudioEnded = () => {
+            if (!sessionPlayerStarted) return;
             if (isSingleM4B || currentTrackIndex >= playlistFiles.length - 1) {
                 showNotification("Audiobook finished!", "info");
-                setTimeout(goBackToUpload, 1000);
+                const token = sessionGeneration;
+                if (endSessionTimeoutId) clearTimeout(endSessionTimeoutId);
+                endSessionTimeoutId = setTimeout(() => {
+                    endSessionTimeoutId = null;
+                    // A new book may have been opened inside the delay; never
+                    // let the finished book's timer tear that session down.
+                    if (token !== sessionGeneration) return;
+                    goBackToUpload();
+                }, 1000);
             } else {
                 playNext();
             }
@@ -1885,13 +2050,23 @@
         
         const toggleMute = () => { audio.muted = !audio.muted; };
 
-        // Manual speed change
+        // Advance speed by an explicit delta. The auto-speed timer uses this and
+        // continues on schedule; a manual change (see applyManualSpeedChange)
+        // interrupts the schedule instead.
         function changeSpeed(increment) {
             let newSpeed = parseFloat((audio.playbackRate + increment).toFixed(2));
             newSpeed = Math.max(SPEED_MIN, Math.min(newSpeed, SPEED_MAX));
             audio.playbackRate = newSpeed;
             updateSpeedUI();
             updateTotalTimeInfo();
+        }
+
+        // A manual speed change is a deliberate override: the auto-speed timer
+        // and its countdown animation must stop rather than keep changing speed.
+        function applyManualSpeedChange(increment) {
+            changeSpeed(increment);
+            stopAutoSpeed();
+            cancelCountdownAnimation();
         }
         
         // --- NEW/UPDATED AUTO-SPEED LOGIC ---
@@ -1931,6 +2106,7 @@
         function handleDisableAutoSpeed() {
             autoSpeedSettings.isActive = false;
             stopAutoSpeed();
+            cancelCountdownAnimation();
             dom.autoSpeedModal.classList.remove('visible');
             updateSpeedUI();
             updateTotalTimeInfo();
@@ -1940,13 +2116,16 @@
 
         function startAutoSpeed() {
             stopAutoSpeed(); // Ensure no multiple intervals are running
-            if (!autoSpeedSettings.isActive) return;
+            if (!autoSpeedSettings.isActive || !sessionPlayerStarted) return;
 
             const intervalMs = autoSpeedSettings.intervalMins * 60 * 1000;
-            
+            const token = sessionGeneration;
+
             autoSpeedIntervalId = setInterval(() => {
+                // A timer that outlives its session must never touch the new one.
+                if (token !== sessionGeneration || !sessionPlayerStarted) return;
                 let speedChange = autoSpeedSettings.increment;
-                
+
                 if (autoSpeedSettings.isWave) {
                     if (autoSpeedSettings.waveCounter % 3 === 2) {
                         speedChange = -autoSpeedSettings.increment;
@@ -1956,7 +2135,7 @@
 
                 // Call the main changeSpeed function to apply the change
                 changeSpeed(speedChange); // This now correctly calls updateTotalTimeInfo
-                
+
                 showNotification(`Speed ${speedChange > 0 ? 'increased' : 'decreased'} to ${audio.playbackRate.toFixed(2)}x`, 'info');
 
             }, intervalMs);
@@ -2039,36 +2218,49 @@
             });
         }
 
-        async function getFileDuration(file) {
+        async function getFileDuration(file, token) {
             return new Promise((resolve) => {
                 if (file.duration) {
                     resolve(file.duration);
                     return;
                 }
                 const tempAudio = new Audio(file.url);
+                let settled = false;
+                const finish = (value) => {
+                    if (settled) return;
+                    settled = true;
+                    // Detach the probe element and release its source reference.
+                    tempAudio.onloadedmetadata = null;
+                    tempAudio.onerror = null;
+                    try { tempAudio.removeAttribute('src'); tempAudio.load(); } catch (e) { /* best effort */ }
+                    resolve(value);
+                };
                 tempAudio.onloadedmetadata = () => {
                     file.duration = tempAudio.duration;
-                    const li = dom.playlistEl.querySelector(`[data-index='${playlistFiles.indexOf(file)}'] .playlist-track-duration`);
-                    if (li) li.textContent = formatTime(file.duration);
-                    resolve(file.duration);
+                    if (token === sessionGeneration) {
+                        const li = dom.playlistEl.querySelector(`[data-index='${playlistFiles.indexOf(file)}'] .playlist-track-duration`);
+                        if (li) li.textContent = formatTime(file.duration);
+                    }
+                    finish(file.duration);
                 };
-                tempAudio.onerror = () => resolve(0);
+                tempAudio.onerror = () => finish(0);
             });
         }
 
-        async function calculateTotalDuration() {
+        async function calculateTotalDuration(token = sessionGeneration) {
             if (isSingleM4B) return;
-            const durations = await Promise.all(playlistFiles.map(getFileDuration));
+            const files = playlistFiles;
+            const durations = await Promise.all(files.map(file => getFileDuration(file, token)));
+            // A duration pass that finishes after the book changed must not
+            // overwrite the new session's total or trigger its UI update.
+            if (token !== sessionGeneration) return;
             totalPlaylistDuration = durations.reduce((acc, curr) => acc + curr, 0);
             updateTotalTimeInfo();
         }
 
         function updateTotalTimeInfo() {
             // First, stop any animation that might be running to prevent conflicts.
-            if (liveCountdownAnimationId) {
-                cancelAnimationFrame(liveCountdownAnimationId);
-                liveCountdownAnimationId = null;
-            }
+            cancelCountdownAnimation();
 
             if (totalPlaylistDuration <= 0 || isNaN(audio.currentTime)) {
                 dom.totalTimeInfo.textContent = '';
@@ -2106,9 +2298,11 @@
             const formattedC = formatTime(totalNormalTime, true);
             dom.totalTimeInfo.innerHTML = `<strong>${formattedA}</strong> / ${formattedB} / ${formattedC}`;
 
-            // Start the smooth visual countdown ONLY if the audio is actually playing.
-            if (!audio.paused) {
-                 liveCountdownAnimationId = requestAnimationFrame(tick);
+            // Start the smooth visual countdown ONLY if the audio is actually playing
+            // and a session is live.
+            if (!audio.paused && sessionPlayerStarted) {
+                liveCountdownSession = sessionGeneration;
+                liveCountdownAnimationId = requestAnimationFrame(tick);
             }
         }
 
@@ -2158,6 +2352,13 @@
         }
 
         function tick() {
+            // A frame that outlives its session (or its owner) must stop itself
+            // instead of continuing to repaint and reschedule forever.
+            if (liveCountdownSession !== sessionGeneration || !sessionPlayerStarted) {
+                liveCountdownAnimationId = null;
+                return;
+            }
+
             // How much real-world time has passed since the countdown started.
             const elapsedRealSeconds = (performance.now() - liveCountdownStartTime) / 1000;
 
@@ -2171,7 +2372,7 @@
             if (strongEl) {
                 strongEl.textContent = formatTime(currentDisplayTime, true);
             }
-            
+
             // Continue the animation loop.
             liveCountdownAnimationId = requestAnimationFrame(tick);
         }
