@@ -179,6 +179,12 @@ impl Progress {
         self.is_done(level_id) || self.reached.contains(level_id)
     }
 
+    /// Which attempt of a level is current: how many times it has been replayed since the
+    /// game started. Work that began under an older number belongs to a past attempt.
+    pub fn generation(&self, level_id: &str) -> u64 {
+        self.replays.get(level_id).copied().unwrap_or(0)
+    }
+
     /// Start a level over: take back its XP and forget its hints, attempts and guesses.
     /// Returns the XP that was taken back.
     pub fn replay(&mut self, level_id: &str) -> u32 {
@@ -370,6 +376,72 @@ mod tests {
             !serde_json::to_string(&p).unwrap().contains("replays"),
             "not saved"
         );
+    }
+
+    #[test]
+    fn a_generation_changes_only_when_replayed() {
+        let mut p = Progress::default();
+        assert_eq!(p.generation("1.1"), 0, "a level starts at attempt 0");
+        // Clearing it does not start a new attempt; only a replay does.
+        p.completed.insert(
+            "1.1".into(),
+            Completion {
+                xp: 30,
+                hints_used: 0,
+                attempts: 1,
+            },
+        );
+        assert_eq!(p.generation("1.1"), 0);
+        p.replay("1.1");
+        assert_eq!(p.generation("1.1"), 1);
+        p.replay("1.1");
+        assert_eq!(p.generation("1.1"), 2);
+        // Another level's attempt is untouched.
+        assert_eq!(p.generation("1.2"), 0);
+    }
+
+    #[test]
+    fn replay_clears_the_draft_and_hint_tier() {
+        let mut p = Progress::default();
+        p.drafts.insert("1.1".into(), "fn main() {}".into());
+        p.hint_tier.insert("1.1".into(), 2);
+        p.wrong_guesses.insert("1.1".into(), 1);
+        p.attempts.insert("1.1".into(), 3);
+        p.replay("1.1");
+        assert!(!p.drafts.contains_key("1.1"));
+        assert!(!p.hint_tier.contains_key("1.1"));
+        assert!(!p.wrong_guesses.contains_key("1.1"));
+        assert!(!p.attempts.contains_key("1.1"));
+    }
+
+    #[test]
+    fn replay_then_clear_returns_the_same_xp_without_doubling() {
+        // Earn 20, replay (take it back), earn 20 again: the total is 20, not 40.
+        let mut p = Progress::default();
+        p.completed.insert(
+            "1.1".into(),
+            Completion {
+                xp: 20,
+                hints_used: 0,
+                attempts: 1,
+            },
+        );
+        p.xp = 20;
+        assert_eq!(p.replay("1.1"), 20);
+        assert_eq!(p.xp, 0);
+        // A fresh clear pays the level's base XP once more, from the returned state.
+        let again = p.xp_for("1.1", 20);
+        p.xp += again;
+        p.completed.insert(
+            "1.1".into(),
+            Completion {
+                xp: again,
+                hints_used: 0,
+                attempts: 1,
+            },
+        );
+        assert_eq!(p.xp, 20);
+        assert_eq!(again, 20);
     }
 
     #[test]

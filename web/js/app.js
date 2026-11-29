@@ -786,6 +786,9 @@ async function runPredict() {
   sound.compile();
   try {
     const r = await api.play(editor.value, lv.id);
+    // Replayed while this ran: its output belongs to the old attempt. Keep what's in the
+    // editor and say nothing — the new attempt starts fresh.
+    if (r.stale) return;
     if (S.level !== lv) return;
     showRunResult({ ...r, summary: r.compiled ? (r.passed ? "This is what it really prints:" : r.summary) : "The real compiler says no:" });
     openConsole(r.compiled ? "output" : "compiler");
@@ -873,6 +876,9 @@ async function answerQuiz(i, btn) {
   const lv = S.level;
   if (S.quizSolved || S.talking) return;
   const res = await api.quiz(lv.id, i);
+  // Replayed while this answer was on its way: it belongs to the old attempt (the server
+  // didn't count it). Leave the editor and the fresh attempt untouched.
+  if (res.stale) return;
   S.game.player = res.player;
   updateHUD();
   if (S.level !== lv) return;

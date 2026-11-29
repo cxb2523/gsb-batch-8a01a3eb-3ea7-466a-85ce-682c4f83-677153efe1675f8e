@@ -59,6 +59,12 @@ impl AppState {
             .ok_or(ApiError(StatusCode::NOT_FOUND, format!("no level {id}")))
     }
 
+    /// Which attempt of a level is current (how many times it has been replayed).
+    /// Work started under an older number belongs to a past attempt.
+    fn generation(&self, id: &str) -> u64 {
+        self.progress.lock().unwrap().generation(id)
+    }
+
     /// Find a level the player is allowed to play right now.
     fn playable(&self, id: &str) -> Result<(&World, usize, &Level), ApiError> {
         let (world, li, level) = self.level(id)?;
@@ -341,14 +347,14 @@ async fn run_level(
         let mut p = s.progress.lock().unwrap();
         p.drafts.insert(req.id.clone(), req.code.clone());
         s.save(&p);
-        p.replays.get(&req.id).copied().unwrap_or(0)
+        p.generation(&req.id)
     };
     let result = runner::check_level(level, &req.code, &s.work_dir()).await;
 
     let mut p = s.progress.lock().unwrap();
     // The level was replayed while this compiled: the run belongs to the old attempt,
     // so it must not clear (or count against) the fresh one.
-    if p.replays.get(&req.id).copied().unwrap_or(0) != generation {
+    if p.generation(&req.id) != generation {
         return Ok(Json(json!({
             "result": result, "xp_gained": 0, "first_clear": false, "world_cleared": false,
             "stale": true, "player": s.player(&p), "next_id": s.level_after(&req.id),
@@ -391,15 +397,29 @@ struct PlayReq {
 
 async fn play(State(s): State<Shared>, Json(req): Json<PlayReq>) -> Result<Json<Value>, ApiError> {
     check_code_size(&req.code)?;
+    // The attempt this run belongs to, taken before it starts compiling.
+    let generation = req.id.as_deref().map(|id| s.generation(id));
     let setup = req
         .id
         .as_deref()
         .and_then(|id| s.level(id).ok())
         .map(|(_, _, l)| runner::Setup::from_level(l))
         .unwrap_or_default();
-    Ok(Json(json!(
-        runner::play(&req.code, &setup, &s.work_dir()).await
-    )))
+    let result = runner::play(&req.code, &setup, &s.work_dir()).await;
+    // "Run it" only shows output and saves nothing. But if the level was replayed while this
+    // ran, the answer belongs to the old attempt: don't hand back an answer (a predict
+    // level's real output) for code that is no longer in the editor.
+    if let (Some(id), Some(generation)) = (req.id.as_deref(), generation) {
+        let p = s.progress.lock().unwrap();
+        if p.generation(id) != generation {
+            return Ok(Json(json!({
+                "stale": true, "player": s.player(&p),
+            })));
+        }
+    }
+    let mut body = json!(result);
+    body["stale"] = json!(false);
+    Ok(Json(body))
 }
 
 #[derive(Deserialize)]
@@ -409,9 +429,21 @@ struct QuizReq {
 }
 
 async fn quiz(State(s): State<Shared>, Json(req): Json<QuizReq>) -> Result<Json<Value>, ApiError> {
+    // The attempt this answer belongs to, taken as soon as the request is handled. Answering
+    // is quick, but a replay already on its way can still land before this answer writes.
+    let generation = s.generation(&req.id);
     let (world, li, level) = s.playable(&req.id)?;
     let correct = level.answer == Some(req.choice);
     let mut p = s.progress.lock().unwrap();
+    // The level was replayed while this answer was on its way: it belongs to the old attempt,
+    // so it must not count for (or against) the fresh one.
+    if p.generation(&req.id) != generation {
+        return Ok(Json(json!({
+            "stale": true, "correct": false, "explanation": "",
+            "xp_gained": 0, "first_clear": false, "world_cleared": false,
+            "player": s.player(&p), "next_id": s.level_after(&req.id),
+        })));
+    }
     p.days_played.insert(today());
     let mut xp_gained = 0;
     let first_clear = correct && !p.completed.contains_key(&req.id);
