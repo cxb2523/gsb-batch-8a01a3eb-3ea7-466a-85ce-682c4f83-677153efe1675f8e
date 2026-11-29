@@ -22,15 +22,63 @@ const piano = new Sound([1,220.5,,,.1,,1,1.5,,,,,,,,,.1]); // piano
 const bass = new Sound([,0,55,,,,,.5,,,,,,,,,,.1,.05]); // bass
 let beatCount, bassNote, pianoNote, chordNote;
 
+// Sources of music notes that have been handed to the audio engine.
+// Tracked so the music can be silenced immediately when muted, paused or
+// when leaving the title screen, instead of letting queued notes ring out.
+const musicSoundSources = [];
+
+// Play one of the music instruments and remember its source so it can be
+// stopped together with the rest of the music. Returns the audio source.
+function musicSoundPlay(sound, volume, pitch, randomnessScale, loop)
+{
+    const source = sound.play(volume, pitch, randomnessScale, loop);
+    if (source)
+    {
+        musicSoundSources.push(source);
+        // drop the reference once the note finishes on its own
+        source.onended = () =>
+        {
+            const i = musicSoundSources.indexOf(source);
+            i >= 0 && musicSoundSources.splice(i, 1);
+        };
+    }
+    return source;
+}
+
+// Stop every music note that is still queued or playing and clear the list.
+// Sound effects triggered outside the music system are left untouched.
+function musicStop()
+{
+    for (const source of musicSoundSources)
+    {
+        source.onended = null;
+        try { source.stop(); } // may already have finished on its own
+        catch(e) {}
+    }
+    musicSoundSources.length = 0;
+}
+
 function musicStart()
 {
+    // make sure no notes from a previous music session linger on
+    musicStop();
     beatCount = bassNote = pianoNote = chordNote = 0;
 }
 
 function musicUpdate()
 {
-    if (!titleScreen || !musicEnable)
+    // The music only runs on the title screen and must follow the game's
+    // sound switch (M key) and pause state exactly:
+    // - while muted, paused or away from the title screen the beat counter
+    //   is frozen and no new notes are generated or queued,
+    // - any notes already queued are stopped so nothing plays in the
+    //   background, and no backlog accumulates while inactive,
+    // - on resume the beat simply continues where it left off.
+    if (!titleScreen || !musicEnable || !soundEnable || paused)
+    {
+        musicSoundSources.length && musicStop();
         return;
+    }
     if (frame%8)
         return;
 
@@ -46,18 +94,18 @@ function musicUpdate()
     // hat
     if (beatCount%128 < 96 || skipAhead)
     if (beatCount%2==0 || !randInt(9))
-        drumHat.play(((beatCount>>1)%4==2 ? .4:.2) - rand(.1));
-    
+        musicSoundPlay(drumHat, ((beatCount>>1)%4==2 ? .4:.2) - rand(.1));
+
     // kick
     if (beatCount%4==0)
-        drumKick.play(((beatCount>>1)%4==0 ? .5:1) - rand(.2));
-    
+        musicSoundPlay(drumKick, ((beatCount>>1)%4==0 ? .5:1) - rand(.2));
+
     // bass line
     if (beatCount >= 32 || skipAhead)
     if (beatCount%2==0 && (beatCount%8==0 || randInt(4)) || !randInt(9))
     {
         const note = scale[mod(bassNote + randSign(), scale.length)];
-        bass.playNote(note, .7);
+        musicSoundPlay(bass, .7, 2**(note/12), 0);
     }
 
     // piano melody
@@ -65,7 +113,7 @@ function musicUpdate()
     if (beatCount%8==0 || beatCount%2 == 0 && randInt(2))
     {
         const note = scale[mod(pianoNote = randInt(9) ? pianoNote - 1 : randInt(9), scale.length)];
-        piano.playNote(note+12,.15);
+        musicSoundPlay(piano, .15, 2**((note+12)/12), 0);
     }
-    beatCount = ++beatCount;
+    ++beatCount;
 }

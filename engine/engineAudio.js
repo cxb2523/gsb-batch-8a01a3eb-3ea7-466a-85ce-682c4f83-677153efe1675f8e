@@ -80,7 +80,7 @@ class Sound
 
         // play the sound
         const playbackRate = pitch + pitch * this.randomness*randomnessScale*rand(-1,1);
-        playSamples(this.sampleChannels, volume, playbackRate, loop);
+        return playSamples(this.sampleChannels, volume, playbackRate, loop);
     }
 
     /** Set the sound volume of the most recently played instance of this sound
@@ -285,9 +285,18 @@ function playSamples(sampleChannels, volume=1, rate=1, loop=false)
     // play the sound
     if (audioContext.state != 'running')
     {
-        // fix stalled audio and play
-        audioContext.resume()
-        //audioContext.resume().then(()=>source.start());
+        // fix stalled audio requiring user interaction: resume the context
+        // and start the source once it is running so every created source is
+        // actually played (and freed) instead of being orphaned. Track stop()
+        // so a pending start never runs on a source that was stopped first
+        // (e.g. music muted while the context was still suspended).
+        let sourceStopped = false;
+        const sourceStop = source.stop.bind(source);
+        source.stop = () => { sourceStopped = true; sourceStop(); };
+        audioContext.resume().then(()=>
+        {
+            sourceStopped || source.start();
+        }).catch(()=>{});
     }
     else
         source.start();
