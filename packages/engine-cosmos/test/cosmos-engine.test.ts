@@ -1841,6 +1841,180 @@ describe('CosmosEngine styling channels', () => {
 });
 
 /**
+ * Image-atlas recovery across WebGL context loss. The slot→ImageData mirror
+ * and the last point-image indices are CPU-side adapter state, so a restore
+ * must re-upload them onto the replacement graph — removed slots as blanks —
+ * and during-loss atlas commits must layer on top in arrival order.
+ */
+describe('CosmosEngine image atlas recovery', () => {
+  it('re-uploads the full slot mirror (removed slots blank) and point indices after restore', async () => {
+    stubCanvas2d();
+    const { engine, events, graph } = await mounted();
+    engine.commit({
+      revision: 1,
+      resources: {
+        imageAtlas: {
+          upserts: [
+            { slot: 0, bitmap: fakeBitmap(4) },
+            { slot: 1, bitmap: fakeBitmap(8) },
+            { slot: 2, bitmap: fakeBitmap(16) },
+          ],
+        },
+        pointImageIndex: new Float32Array([0, 1, 2]),
+      },
+    });
+    // A pre-loss removal must survive recovery as a blank, not vanish.
+    engine.commit({ revision: 2, resources: { imageAtlas: { removeSlots: [1] } } });
+
+    graph.canvas!.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+    graph.canvas!.dispatchEvent(new Event('webglcontextrestored'));
+    await flushAsync();
+
+    const recreated = h.constructed[h.constructed.length - 1]!;
+    expect(recreated).not.toBe(graph);
+    expect(events.onContextEvent).toHaveBeenLastCalledWith({ type: 'restored' });
+
+    const uploads = recreated.calls.filter((c) => c.method === 'setImageData');
+    expect(uploads).toHaveLength(1);
+    const atlas = uploads[0]!.args[0] as AtlasEntry[];
+    expect(atlas).toHaveLength(3); // slot indices stay stable
+    expect(atlas[0]!.width).toBe(4);
+    expect(atlas[1]!.width).toBe(1); // removed pre-loss slot: blank, not lost
+    expect(atlas[2]!.width).toBe(16);
+
+    const indexCalls = recreated.calls.filter((c) => c.method === 'setPointImageIndices');
+    expect(indexCalls).toHaveLength(1);
+    expect(Array.from(indexCalls[0]!.args[0] as Float32Array)).toEqual([0, 1, 2]);
+
+    // The re-upload is drawn without waiting for the core's replay.
+    expect(recreated.calls.some((c) => c.method === 'render')).toBe(true);
+    expect(diagnosticsWithCode(events, 'engine:image-channel-unavailable')).toHaveLength(0);
+  });
+
+  it('layers out-of-order during-loss atlas commits over the pre-loss mirror in arrival order', async () => {
+    const ctx2d = stubCanvas2d();
+    const { engine, graph } = await mounted();
+    engine.commit({
+      revision: 1,
+      resources: {
+        imageAtlas: {
+          upserts: [
+            { slot: 0, bitmap: fakeBitmap(4) },
+            { slot: 1, bitmap: fakeBitmap(8) },
+            { slot: 2, bitmap: fakeBitmap(16) },
+          ],
+        },
+      },
+    });
+
+    graph.canvas!.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+
+    // Slot 0: upsert THEN remove while lost → blank. Slot 1: remove THEN
+    // upsert while lost → the new image. Arrival order decides both.
+    const bmp0 = fakeBitmap(32);
+    const bmp1 = fakeBitmap(64);
+    engine.commit({
+      revision: 2,
+      resources: { imageAtlas: { upserts: [{ slot: 0, bitmap: bmp0 }] } },
+    });
+    engine.commit({ revision: 3, resources: { imageAtlas: { removeSlots: [0, 1] } } });
+    engine.commit({
+      revision: 4,
+      resources: { imageAtlas: { upserts: [{ slot: 1, bitmap: bmp1 }] } },
+    });
+
+    graph.canvas!.dispatchEvent(new Event('webglcontextrestored'));
+    await flushAsync();
+
+    const recreated = h.constructed[h.constructed.length - 1]!;
+    const uploads = recreated.calls.filter((c) => c.method === 'setImageData');
+    // First upload: the pre-loss mirror, restored verbatim — recovery does
+    // not clobber it with the stashed ops, nor vice versa.
+    expect(uploads).toHaveLength(2);
+    const mirror = uploads[0]!.args[0] as AtlasEntry[];
+    expect([mirror[0]!.width, mirror[1]!.width, mirror[2]!.width]).toEqual([4, 8, 16]);
+
+    // Final upload: mirror + during-loss ops folded in arrival order.
+    const final = uploads[1]!.args[0] as AtlasEntry[];
+    expect(final).toHaveLength(3);
+    expect(final[0]!.width).toBe(1); // upsert-then-remove → blank
+    expect(final[1]!.width).toBe(64); // remove-then-upsert → new image
+    expect(final[2]!.width).toBe(16); // untouched pre-loss slot survives
+
+    // Slot 0's superseded during-loss upsert never reached the 2D canvas.
+    expect(ctx2d.drawImage).not.toHaveBeenCalledWith(bmp0, 0, 0);
+    expect(ctx2d.drawImage).toHaveBeenCalledWith(bmp1, 0, 0);
+    expect(engine.appliedRevision()).toBe(4);
+  });
+
+  it('reports the unavailable image channel once across loss/restore and keeps indices unwritten', async () => {
+    stubCanvas2dUnavailable();
+    const { engine, events, graph } = await mounted();
+
+    engine.commit({
+      revision: 1,
+      resources: {
+        imageAtlas: { upserts: [{ slot: 0, bitmap: fakeBitmap(4) }] },
+        pointImageIndex: new Float32Array([0]),
+      },
+    });
+    expect(diagnosticsWithCode(events, 'engine:image-channel-unavailable')).toHaveLength(1);
+
+    graph.canvas!.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+    // Stashed while lost; flushed during recovery into the same dead channel.
+    engine.commit({
+      revision: 2,
+      resources: {
+        imageAtlas: { upserts: [{ slot: 1, bitmap: fakeBitmap(8) }] },
+        pointImageIndex: new Float32Array([1]),
+      },
+    });
+    graph.canvas!.dispatchEvent(new Event('webglcontextrestored'));
+    await flushAsync();
+
+    expect(events.onContextEvent).toHaveBeenLastCalledWith({ type: 'restored' });
+    // The restore-time re-upload attempt must not re-report the diagnostic.
+    expect(diagnosticsWithCode(events, 'engine:image-channel-unavailable')).toHaveLength(1);
+
+    const recreated = h.constructed[h.constructed.length - 1]!;
+    expect(recreated.calls.filter((c) => c.method === 'setImageData')).toHaveLength(0);
+    expect(recreated.calls.filter((c) => c.method === 'setPointImageIndices')).toHaveLength(0);
+  });
+
+  it('keeps atlas commits inert after terminal recovery failure: lazy stash, never throws', async () => {
+    stubCanvas2d();
+    const { engine, events, graph } = await mounted();
+    const graphCount = h.constructed.length;
+    graph.canvas!.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+    h.MockGraph.constructorShouldThrow = true;
+    cleanups.push(() => {
+      h.MockGraph.constructorShouldThrow = false;
+    });
+    graph.canvas!.dispatchEvent(new Event('webglcontextrestored'));
+    await flushAsync();
+    expect(events.onContextEvent).toHaveBeenLastCalledWith({
+      type: 'failed',
+      error: expect.any(Error),
+    });
+
+    expect(() =>
+      engine.commit({
+        revision: 7,
+        resources: {
+          imageAtlas: { upserts: [{ slot: 0, bitmap: fakeBitmap(4) }] },
+          pointImageIndex: new Float32Array([0]),
+        },
+      }),
+    ).not.toThrow();
+
+    // Nothing was applied, converted, or reported; the commit stays stashed.
+    expect(h.constructed).toHaveLength(graphCount);
+    expect(diagnosticsWithCode(events, 'engine:image-channel-unavailable')).toHaveLength(0);
+    expect(events.onError).not.toHaveBeenCalled();
+  });
+});
+
+/**
  * stage-4 cluster force. Evidence for the honest
  * `clusterForce: true` declaration lives in the CosmosEngine capability
  * comment and README: cosmos 3.3.0's `index.d.ts` exposes setPointClusters /

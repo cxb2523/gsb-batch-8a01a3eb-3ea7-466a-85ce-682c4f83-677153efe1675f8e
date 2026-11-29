@@ -270,6 +270,13 @@ export class CosmosEngine implements GraphEngine {
   private imageSlots: (ImageData | null)[] = [];
   /** Lazily created 1×1 transparent entry filling removed/hole slots. */
   private blankImage: ImageData | null = null;
+  /**
+   * Owned copy of the last pointImageIndex actually written to the graph.
+   * Mirrored so context recovery can re-write the indices onto the
+   * replacement graph (caller-owned array views expire when commit()
+   * returns, so the mirror is always a private copy).
+   */
+  private lastPointImageIndex: Float32Array | null = null;
   /** One-shot guard for the `engine:image-channel-unavailable` diagnostic. */
   private imageChannelUnavailable = false;
 
@@ -683,6 +690,7 @@ export class CosmosEngine implements GraphEngine {
     this.pendingCommit = null;
     this.imageSlots = [];
     this.blankImage = null;
+    this.lastPointImageIndex = null;
   }
 
   // --- gated overlay/activity clock (see module header) ---
@@ -870,6 +878,12 @@ export class CosmosEngine implements GraphEngine {
       // the core's full replay after `restored`) re-arm via requestTicks
       // no unconditional restart, no re-diagnostic.
       this.requestTicks(2);
+      // The image atlas is adapter-owned state, not part of any commit the
+      // core will replay: re-upload the CPU-side slot mirror (removed slots
+      // as blanks) and the last point indices BEFORE flushing the stashed
+      // commit, so during-loss atlas operations layer on top of the pre-loss
+      // state in arrival order instead of either side clobbering the other.
+      this.restoreImageChannel(graph);
       const pending = this.pendingCommit;
       this.pendingCommit = null;
       if (pending) this.applyCommit(graph, pending);
@@ -1409,8 +1423,43 @@ export class CosmosEngine implements GraphEngine {
     // Indices into an atlas that can never be populated are meaningless
     // once the channel is known-unavailable the whole channel no-ops.
     if (resources.pointImageIndex && !this.imageChannelUnavailable) {
+      // Mirror an owned copy for context recovery; the caller's array view
+      // expires when commit() returns.
+      this.lastPointImageIndex = resources.pointImageIndex.slice();
       graph.setPointImageIndices(resources.pointImageIndex);
     }
+  }
+
+  /**
+   * Re-uploads the adapter-owned image channel onto a freshly built graph
+   * after context recovery. The slot mirror is CPU-side (ImageData), so it
+   * survives context loss: the FULL slot array is rewritten — removed slots
+   * as blanks, never dropped — followed by the last point-image indices.
+   * Runs before the stashed-commit flush so during-loss atlas operations
+   * layer over the pre-loss state in arrival order. No-ops when nothing was
+   * ever uploaded, and stays silent (the diagnostic is one-shot) when the
+   * 2D-conversion channel is unavailable — indices stay unwritten then too.
+   */
+  private restoreImageChannel(graph: CosmosGraph): void {
+    if (this.imageChannelUnavailable) return;
+    let restored = false;
+    if (this.imageSlots.length > 0) {
+      const blank = this.blankImage ?? (this.blankImage = this.canvasImageData(1, 1));
+      if (blank === null) {
+        // One-shot guarded: a restore-time re-upload never re-reports.
+        this.reportImageChannelUnavailable();
+        return;
+      }
+      // Array.from (not .map) so sparse holes also materialize as blanks.
+      graph.setImageData(Array.from(this.imageSlots, (d) => d ?? blank));
+      restored = true;
+    }
+    if (this.lastPointImageIndex !== null) {
+      graph.setPointImageIndices(this.lastPointImageIndex);
+      restored = true;
+    }
+    // Make the re-upload visible without waiting for the core's replay.
+    if (restored) graph.render();
   }
 
   /**
