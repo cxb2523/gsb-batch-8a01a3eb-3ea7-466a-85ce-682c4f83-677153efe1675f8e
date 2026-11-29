@@ -1,0 +1,444 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) YEAR ORGANIZATION
+# FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: PACKAGE VERSION\n"
+"POT-Creation-Date: 2026-02-03 22:38+0100\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: pygettext.py 1.5\n"
+
+
+#: aboutdialog.py:23
+msgid "Numeric Keypad Map"
+msgstr ""
+
+#: aboutdialog.py:73 aboutdialog.py:94 slowplay.py:351
+msgid "About"
+msgstr ""
+
+#: aboutdialog.py:88
+msgid "Close"
+msgstr ""
+
+#: aboutdialog.py:95
+msgid "Shortcuts"
+msgstr ""
+
+#: aboutdialog.py:106
+msgid "Created by"
+msgstr ""
+
+#: aboutdialog.py:119
+msgid "GENERAL SHORTCUTS:"
+msgstr ""
+
+#: aboutdialog.py:120 slowplay.py:407
+msgid "Open a file"
+msgstr ""
+
+#: aboutdialog.py:121
+msgid "Open recent files list"
+msgstr ""
+
+#: aboutdialog.py:122
+msgid "Open YouTube dialog"
+msgstr ""
+
+#: aboutdialog.py:123
+msgid "Quit"
+msgstr ""
+
+#: aboutdialog.py:124
+msgid "PLAYBACK SHORTCUTS:"
+msgstr ""
+
+#: aboutdialog.py:125 slowplay.py:325
+msgid "Play/Pause"
+msgstr ""
+
+#: aboutdialog.py:126
+msgid "Stop and rewind"
+msgstr ""
+
+#: aboutdialog.py:127
+msgid "Rewind 5 seconds"
+msgstr ""
+
+#: aboutdialog.py:128
+msgid "Rewind 10 seconds"
+msgstr ""
+
+#: aboutdialog.py:129
+msgid "Rewind 15 seconds"
+msgstr ""
+
+#: aboutdialog.py:130
+msgid "Forward 5 seconds"
+msgstr ""
+
+#: aboutdialog.py:131
+msgid "Forward 10 seconds"
+msgstr ""
+
+#: aboutdialog.py:132
+msgid "Forward 15 seconds"
+msgstr ""
+
+#: aboutdialog.py:133
+msgid "Rewind"
+msgstr ""
+
+#: aboutdialog.py:134
+msgid "Playback speed +5%"
+msgstr ""
+
+#: aboutdialog.py:135
+msgid "Playback speed -5%"
+msgstr ""
+
+#: aboutdialog.py:136
+msgid "Reset playback speed to 100%"
+msgstr ""
+
+#: aboutdialog.py:137
+msgid "Transpose +1 semitone"
+msgstr ""
+
+#: aboutdialog.py:138
+msgid "Transpose -1 semitone"
+msgstr ""
+
+#: aboutdialog.py:139
+msgid "LOOP SHORTCUTS:"
+msgstr ""
+
+#: aboutdialog.py:140
+msgid "Toggle loop playing"
+msgstr ""
+
+#: aboutdialog.py:141
+msgid "Set loop start"
+msgstr ""
+
+#: aboutdialog.py:142
+msgid "Set loop end"
+msgstr ""
+
+#: aboutdialog.py:143
+msgid "Reset loop start"
+msgstr ""
+
+#: aboutdialog.py:144
+msgid "Reset loop end"
+msgstr ""
+
+#: aboutdialog.py:165
+msgid "SHOW NUM. KEYPAD MAP"
+msgstr ""
+
+#: filedialogs.py:71 filedialogs.py:101
+msgid "Supported files"
+msgstr ""
+
+#: filedialogs.py:74
+msgid "All files: *"
+msgstr ""
+
+#: filedialogs.py:108
+msgid "All files"
+msgstr ""
+
+#: player.py:41
+msgid "You need to install the Gstreamer soundtouch elements for this program to work."
+msgstr ""
+
+#: player.py:49
+msgid "Error: impossible to instantiate sink: '{}'. Reverting to default sink"
+msgstr ""
+
+#: recentdialog.py:13
+msgid "Select recent file..."
+msgstr ""
+
+#: recentdialog.py:39
+msgid "OK"
+msgstr ""
+
+#: recentdialog.py:42 ytmanage.py:61
+msgid "Cancel"
+msgstr ""
+
+#: recentdialog.py:45
+msgid "Show full path"
+msgstr ""
+
+#: slowplay.py:129
+msgid "Playback control"
+msgstr ""
+
+#: slowplay.py:130
+msgid "Loop control"
+msgstr ""
+
+#: slowplay.py:140
+msgid "Speed:"
+msgstr ""
+
+#: slowplay.py:153
+msgid "Reset speed"
+msgstr ""
+
+#: slowplay.py:163
+msgid "Transpose:"
+msgstr ""
+
+#: slowplay.py:176
+msgid "Reset transpose"
+msgstr ""
+
+#: slowplay.py:184
+msgid "Pitch (cents):"
+msgstr ""
+
+#: slowplay.py:196
+msgid "Reset pitch"
+msgstr ""
+
+#: slowplay.py:205
+msgid "Volume:"
+msgstr ""
+
+#: slowplay.py:235
+msgid ""
+"Reset loop start point\n"
+"Shortcut: Ctrl+A"
+msgstr ""
+
+#: slowplay.py:239
+msgid ""
+"Set loop start point\n"
+"Shortcut: A"
+msgstr ""
+
+#: slowplay.py:244 slowplay.py:248
+msgid "Move loop start left by"
+msgstr ""
+
+#: slowplay.py:244 slowplay.py:248 slowplay.py:252 slowplay.py:256
+#: slowplay.py:283 slowplay.py:287 slowplay.py:291 slowplay.py:295
+msgid "milliseconds"
+msgstr ""
+
+#: slowplay.py:252 slowplay.py:256
+msgid "Move loop start right by"
+msgstr ""
+
+#: slowplay.py:274
+msgid ""
+"Reset loop end point\n"
+"Shortcut: Ctrl+B"
+msgstr ""
+
+#: slowplay.py:278
+msgid ""
+"Set loop end point\n"
+"Shortcut: B"
+msgstr ""
+
+#: slowplay.py:283 slowplay.py:287
+msgid "Move loop end left by"
+msgstr ""
+
+#: slowplay.py:291 slowplay.py:295
+msgid "Move loop end right by"
+msgstr ""
+
+#: slowplay.py:309
+msgid "Enable loop"
+msgstr ""
+
+#: slowplay.py:313
+msgid ""
+"Toggle loop playing\n"
+"Shortcut: L"
+msgstr ""
+
+#: slowplay.py:322
+msgid "Play"
+msgstr ""
+
+#: slowplay.py:328 ytmanage.py:57
+msgid "Open"
+msgstr ""
+
+#: slowplay.py:331
+msgid ""
+"Open a file.\n"
+"Right-click to reopen a recent file"
+msgstr ""
+
+#: slowplay.py:343
+msgid "Click to extract audio from a YouTube video"
+msgstr ""
+
+#: slowplay.py:346
+msgid "Save as..."
+msgstr ""
+
+#: slowplay.py:348
+msgid "Save the file with current speed/pitch settings as MP3 or WAV"
+msgstr ""
+
+#: slowplay.py:353
+msgid "Show info about this software"
+msgstr ""
+
+#: slowplay.py:448
+msgid "Error: file not found"
+msgstr ""
+
+#: slowplay.py:449
+msgid "Unable to open file: {}"
+msgstr ""
+
+#: slowplay.py:532 slowplay.py:806 slowplay.py:830
+msgid "Please open a file..."
+msgstr ""
+
+#: slowplay.py:543
+msgid "Filename error..."
+msgstr ""
+
+#: slowplay.py:544
+msgid "Unable to save file: {}"
+msgstr ""
+
+#: slowplay.py:556
+msgid "Overwrite confirmation"
+msgstr ""
+
+#: slowplay.py:557
+msgid ""
+"{}\n"
+"already exists.\n"
+"\n"
+"Do you want to overwrite it?"
+msgstr ""
+
+#: slowplay.py:577
+msgid "Cancel file save"
+msgstr ""
+
+#: slowplay.py:587
+msgid "Saving file: {}..."
+msgstr ""
+
+#: slowplay.py:604
+msgid "Save as.."
+msgstr ""
+
+#: slowplay.py:622
+msgid "Error: unable to find "
+msgstr ""
+
+#: slowplay.py:623
+msgid " on your system and retry."
+msgstr ""
+
+#: slowplay.py:623
+msgid "Please install "
+msgstr ""
+
+#: slowplay.py:649 slowplay.py:673
+msgid "Error"
+msgstr ""
+
+#: slowplay.py:650
+msgid "Unable to download audio file from YouTube."
+msgstr ""
+
+#: slowplay.py:674
+msgid "No file was recently open with this software. Please open one by clicking the open button"
+msgstr ""
+
+#: slowplay.py:708
+msgid "Loop enabled"
+msgstr ""
+
+#: slowplay.py:713
+msgid "Loop disabled"
+msgstr ""
+
+#: slowplay.py:1283
+msgid "Specify a GStreamer custom sink"
+msgstr ""
+
+#: slowplay.py:1284
+msgid "Clear the list of recently played media"
+msgstr ""
+
+#: slowplay.py:1286
+msgid "URI of the media to open"
+msgstr ""
+
+#: ytmanage.py:47
+msgid "Open YouTube Video..."
+msgstr ""
+
+#: ytmanage.py:68
+msgid "URL: "
+msgstr ""
+
+#: ytmanage.py:71
+msgid "Paste a YouTube URL here..."
+msgstr ""
+
+#: ytmanage.py:80
+msgid "Click to search YouTube video"
+msgstr ""
+
+#: ytmanage.py:129
+msgid "Error: no URL specified"
+msgstr ""
+
+#: ytmanage.py:130
+msgid "Please paste a YouTube URL into the edit box"
+msgstr ""
+
+#: ytmanage.py:151
+msgid "Error: unable to find the video..."
+msgstr ""
+
+#: ytmanage.py:152
+msgid ""
+"Unable to retrieve the required video\n"
+"\n"
+"Please make sure you entered a valid YouTube URL."
+msgstr ""
+
+#: ytmanage.py:159
+msgid "by: "
+msgstr ""
+
+#: ytmanage.py:160
+msgid "Views: "
+msgstr ""
+
+#: ytmanage.py:169
+msgid "Error: unable to download the thumbnail..."
+msgstr ""
+
+#: ytmanage.py:170
+msgid ""
+"Unable to retrieve the video thubnail\n"
+"\n"
+"Uhmmmmm... This is very strange"
+msgstr ""
+

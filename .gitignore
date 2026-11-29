@@ -1,0 +1,15 @@
+#Directories
+slowplay/resources/Working/
+**/__pycache__/
+hooks/
+build/
+dist/
+binaries/
+.venv/
+
+#files
+/slowplay.spec
+/sp-make-dist
+/sp
+/setup.py
+/hook-tkinterdnd2.py
