@@ -32,7 +32,9 @@
   "scripts": {
     "dev": "tsup --watch",
     "build": "tsup",
-    "lint": "npx pretty-quick"
+    "lint": "npx pretty-quick",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "resolutions": {
     "typescript": "^5.4.2"
@@ -42,15 +44,20 @@
     "@commitlint/config-conventional": "^19.1.0",
     "@semantic-release/changelog": "^6.0.3",
     "@semantic-release/git": "^10.0.1",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^14.3.1",
     "@types/react": "^18.2.67",
     "concurrently": "^8.2.2",
     "husky": "^9.0.11",
+    "jsdom": "^25.0.1",
     "nodemon": "^3.1.0",
     "pretty-quick": "^4.0.0",
     "react": "^18.2.0",
+    "react-dom": "^18.3.1",
     "regenerator-runtime": "^0.14.1",
+    "tsup": "^8.0.2",
     "typescript": "^5.3.3",
-    "tsup": "^8.0.2"
+    "vitest": "^2.1.9"
   },
   "peerDependencies": {
     "react": "^16.8.0  || ^17 || ^18"

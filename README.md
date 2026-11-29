@@ -42,7 +42,8 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body className={inter.className}>
-        <NowPlayingContextProvider>{children}</NowPlayingContextProvider> // e.g. custom provider tags wrap entire body of app
+        <NowPlayingContextProvider>{children}</NowPlayingContextProvider> // e.g. custom provider
+        tags wrap entire body of app
       </body>
     </html>
   );
@@ -91,6 +92,62 @@ export default function MyComponent() {
 }
 ```
 
+## Playback sessions
+
+Every call to `play()` starts a new **playback session**, and only one session
+can be active at a time. A session owns the source of the hidden `<audio>`
+element and — when the source is a `Blob` or `MediaSource` — the object URL
+created for it with `URL.createObjectURL()`.
+
+### Starting and interrupting sessions
+
+- Each `play()` generates a new session and immediately ends any session that
+  is still starting. If another `play()` or `stop()` happens while the previous
+  `play()` promise is still pending, that promise **rejects** with a
+  `PlaybackInterruptedError` instead of resolving against audio that is no
+  longer playing.
+- Because every state update is tagged with its session, a slow first
+  `play()` that resolves after a second one has started can never roll the
+  `uid` back to the older value. `uid` always reflects the most recent
+  session.
+- `stop()` ends the active session the same way: the pending `play()` promise
+  rejects, `uid` becomes `undefined`, and the player is paused with
+  `currentTime` reset to `0`.
+
+```tsx
+import { PlaybackInterruptedError } from "react-nowplaying";
+
+try {
+  await play(blob, "audio/mp3", "track-1");
+} catch (error) {
+  if (error instanceof PlaybackInterruptedError) {
+    // A newer play()/stop() superseded this call; nothing to clean up.
+    return;
+  }
+  throw error;
+}
+```
+
+### Object URL lifecycle
+
+Object URLs are scoped to the session that created them and are released with
+`URL.revokeObjectURL()` exactly once, when that session ends:
+
+- when a newer `play()` replaces it (source switch),
+- when `stop()` is called,
+- when playback finishes naturally (`ended`),
+- when the context provider unmounts.
+
+Plain string URLs (including data URLs) are never revoked, since they were not
+created by the context. `MediaSource` inputs go through `URL.createObjectURL()`
+and are treated the same as `Blob` inputs.
+
+### Unmounting
+
+On unmount the provider removes its `ended` listener, rejects any `play()`
+promise still in flight and revokes the active object URL. No state updates
+are scheduled after unmount.
+
 ## Audio Controls
 
 Using our context's hook, we return native controls from the `<audio>` native, with the exception of `play()`. If you `pause()` your audio, you can now use `resume()`.
@@ -113,6 +170,22 @@ In our recent project, we faced challenges with automatically playing audio acro
 - We created a custom hook that exposes an instance of the audio element, making it easier to manage playback. The hook extends the interface of an audio element.
 
 This approach allows for seamless audio playback across a wide range of browsers and devices, ensuring users have a consistent experience.
+
+## Testing
+
+The package ships with a [Vitest](https://vitest.dev/) +
+[Testing Library](https://testing-library.com/docs/react-testing-library/intro/)
+suite that runs locally against a mocked media element in jsdom. It covers
+source-switching races (an older `play()` resolving after a newer one),
+interruption by `stop()`, object URL revocation on switch/stop/end/unmount,
+string URLs never being revoked, and `MediaSource` support.
+
+```bash
+npm install
+npm test
+```
+
+Use `npm run test:watch` to re-run the suite while developing.
 
 ## Getting Help
 

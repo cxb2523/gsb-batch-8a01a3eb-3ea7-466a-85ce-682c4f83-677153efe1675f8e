@@ -2,18 +2,28 @@
 
 import Image from "next/image";
 import { useNowPlaying } from "react-nowplaying";
+import { useRef } from "react";
 
 export default function Home() {
   const { player, play, uid, stop } = useNowPlaying();
+
+  /**
+   * Bumped on every Blob button press so the response of an in-flight fetch
+   * that has been superseded by a newer press is ignored instead of starting
+   * a stale playback session.
+   */
+  const blobRequestRef = useRef(0);
 
   if (player) {
     player.volume = 0.1;
   }
 
   const playBlobAudio = () => {
+    const requestId = ++blobRequestRef.current;
     fetch("test.mp3")
       .then((response) => response.blob())
       .then((blob) => {
+        if (requestId !== blobRequestRef.current) return;
         play(blob, "audio/mp3", "blob");
       })
       .catch((error) => console.error("Error fetching the audio:", error));
@@ -21,6 +31,7 @@ export default function Home() {
   };
 
   const playUrlAudio = () => {
+    blobRequestRef.current++;
     play("/test.mp3", "audio/mp3", "url");
   };
 
@@ -119,6 +130,9 @@ export default function Home() {
               URL source
             </button>
           </span>
+          <p className="w-full text-center text-sm text-white/70 font-mono">
+            current uid: {uid === undefined ? "undefined" : `"${uid}"`}
+          </p>
         </main>
       </div>
     </>
