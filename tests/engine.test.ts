@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { GameEngine, seededRandom, type RandomSource } from '../src/game/engine';
-import { DEFAULT_CONFIG, type GameConfig } from '../src/game/types';
+import { DEFAULT_CONFIG, type GameConfig, type GameEvent } from '../src/game/types';
 
 /** Deterministic engine: no bombs, no goldens, no breathing, always first free hole. */
 const makeEngine = (
@@ -304,20 +304,40 @@ describe('GameEngine — time and difficulty', () => {
   });
 
   it('records how long the best combo lasted (PRD §4.9 record #3)', () => {
-    const engine = makeEngine({ roundMs: 1_000, baseSpawnMs: 1_000, baseTtlMs: 100_000 });
+    // A generous settle grace keeps the round open long enough to observe the
+    // streak ageing inside the settle window before gameover folds it in.
+    // Spawns every 250 ms; the second target is left un-whacked so the board is
+    // not empty when the bell rings and the round actually enters settle.
+    const engine = makeEngine({
+      holes: 3,
+      roundMs: 1_000,
+      baseSpawnMs: 250,
+      baseTtlMs: 100_000,
+      settleGraceMs: 1_000,
+    });
     engine.start();
 
     engine.tick(250);
-    engine.whack(engine.snapshot.moles[0]!.hole); // combo starts at t=250
+    engine.whack(engine.snapshot.moles[0]!.hole); // combo starts at active t=250
     expect(engine.snapshot.comboMs).toBe(0);
 
-    engine.tick(500);
+    engine.tick(500); // active t=750; another target is now on the board
     expect(engine.snapshot.comboMs).toBe(500);
+    expect(engine.snapshot.moles.length).toBeGreaterThan(0);
 
-    engine.tick(250); // reaches the bell, combo is still alive
+    engine.tick(250); // reaches the bell at t=1000, combo is still alive
+    expect(engine.snapshot.phase).toBe('playing');
+    expect(engine.snapshot.elapsedMs).toBe(1_000);
+
+    // The settle window is still active play time: the streak keeps ageing even
+    // though elapsedMs (the regulation clock) is frozen at roundMs.
+    engine.tick(100);
+    expect(engine.snapshot.phase).toBe('playing');
+    expect(engine.snapshot.comboMs).toBe(850);
+
     engine.tick(5_000); // settle grace expires and the combo is folded in
     expect(engine.snapshot.phase).toBe('over');
-    expect(engine.snapshot.comboMs).toBe(750);
+    expect(engine.snapshot.comboMs).toBe(5_850);
   });
 
   it('freezes the simulation while paused', () => {
@@ -494,6 +514,328 @@ describe('GameEngine — round goal (R9)', () => {
     // The goal can only be announced once.
     const after = engine.tick(1000).filter((event) => event.type === 'goal').length;
     expect(goalEvents + after).toBeLessThanOrEqual(1);
+  });
+});
+
+describe('GameEngine — combo clock freezes while paused', () => {
+  it('excludes paused time from the running combo and resumes where it left off', () => {
+    const engine = makeEngine({
+      roundMs: 10_000,
+      baseSpawnMs: 100,
+      baseTtlMs: 100_000,
+      bombChance: 0,
+      goldenChance: 0,
+    });
+    engine.start();
+
+    engine.tick(200); // combo starts at active t=200
+    engine.whack(engine.snapshot.moles[0]!.hole);
+    expect(engine.snapshot.combo).toBe(1);
+
+    engine.tick(300); // active t=500 → 300 ms of combo time
+    expect(engine.snapshot.comboMs).toBe(300);
+
+    engine.pause();
+    engine.tick(5_000); // frozen: no simulation time accumulates
+    engine.resume();
+    expect(engine.snapshot.comboMs).toBe(300);
+    expect(engine.snapshot.combo).toBe(1);
+
+    engine.tick(200); // resumes from the same point → 500 ms of combo time
+    expect(engine.snapshot.comboMs).toBe(500);
+  });
+
+  it('folds a combo broken after a pause without counting the paused interval', () => {
+    // The mole outlives regulation play but escapes shortly after resume, so the
+    // break happens entirely outside the pause and the paused 5 s cannot leak
+    // into the measured streak length.
+    const engine = makeEngine({
+      roundMs: 10_000,
+      baseSpawnMs: 100,
+      baseTtlMs: 750,
+      bombChance: 0,
+      goldenChance: 0,
+    });
+    engine.start();
+
+    engine.tick(200);
+    engine.whack(engine.snapshot.moles[0]!.hole); // combo starts at active t=200
+    engine.tick(300); // active t=500, the mole has 450 ms of ttl left
+    expect(engine.snapshot.comboMs).toBe(300);
+
+    engine.pause();
+    engine.tick(5_000); // frozen: the mole's ttl and the combo clock both wait
+    engine.resume();
+    expect(engine.snapshot.combo).toBe(1);
+    expect(engine.snapshot.comboMs).toBe(300);
+
+    // The mole has exactly 450 ms of ttl left; that active interval — and not
+    // the 5 s pause — is what lands in the record when it escapes.
+    const events = engine.tick(450);
+    expect(events.some((event) => event.type === 'escape')).toBe(true);
+    expect(engine.snapshot.combo).toBe(0);
+    expect(engine.snapshot.comboMs).toBe(750);
+  });
+});
+
+describe('GameEngine — settle window hits, goal progress and bonus', () => {
+  /**
+   * RNG script: goal draws (constructor + start) pick index 2 → golden3, every
+   * spawned mole is golden and holes follow the default free-hole order.
+   */
+  const goldenScript = (): number => 0.5;
+
+  const advanceToBell = (engine: GameEngine, roundMs: number): void => {
+    while (engine.snapshot.elapsedMs < roundMs && engine.snapshot.phase === 'playing') {
+      engine.tick(16);
+    }
+    expect(engine.snapshot.elapsedMs).toBe(roundMs);
+    expect(engine.snapshot.phase).toBe('playing');
+  };
+
+  it('counts golden hits landed after the bell towards the goal and the +20% bonus', () => {
+    const engine = makeEngine(
+      {
+        holes: 4,
+        roundMs: 500,
+        baseSpawnMs: 100,
+        baseTtlMs: 100_000,
+        breatheMs: 0,
+        goldenChance: 1,
+        bombChance: 0,
+      },
+      goldenScript,
+    );
+    engine.start();
+    expect(engine.goalDefinition.id).toBe('golden3');
+
+    advanceToBell(engine, 500);
+    const atBell = engine.snapshot;
+    expect(atBell.goal.done).toBe(false);
+    const goldenOnBoard = atBell.moles.length;
+    expect(goldenOnBoard).toBeGreaterThan(0);
+
+    // Whack every in-flight golden during the settle window. The round only ends
+    // once the board is empty (or the grace cap is hit).
+    let settleHits = 0;
+    while (engine.snapshot.phase === 'playing') {
+      const target = engine.snapshot.moles[0];
+      if (!target) {
+        engine.tick(16);
+        continue;
+      }
+      const result = engine.whack(target.hole);
+      if (result.outcome === 'golden') settleHits += 1;
+      const events = engine.tick(16);
+      if (events.some((event) => event.type === 'gameover')) break;
+    }
+
+    expect(settleHits).toBe(goldenOnBoard);
+    expect(settleHits).toBeGreaterThanOrEqual(3); // enough to finish golden3
+
+    const done = engine.snapshot;
+    expect(done.phase).toBe('over');
+    expect(done.stats.golden).toBe(settleHits);
+    expect(done.goal.done).toBe(true);
+    // Every settle-window golden added its 50 points, and the +20% is applied to
+    // the score that now includes them.
+    expect(done.score).toBe(settleHits * 50);
+    expect(done.finalScore).toBe(Math.round(done.score * 1.2));
+  });
+
+  it('keeps normal and bomb stats updating during the settle window', () => {
+    const values = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.01];
+    let cursor = 0;
+    const scripted = (): number => values[Math.min(cursor++, values.length - 1)]!;
+
+    const engine = makeEngine(
+      {
+        holes: 4,
+        roundMs: 500,
+        baseSpawnMs: 100,
+        baseTtlMs: 100_000,
+        breatheMs: 0,
+        goldenChance: 0,
+        bombChance: 0.5,
+      },
+      scripted,
+    );
+    engine.start();
+
+    advanceToBell(engine, 500);
+    const kinds = engine.snapshot.moles.map((mole) => mole.kind);
+    expect(kinds).toContain('bomb');
+
+    const before = engine.snapshot.stats;
+    const bomb = engine.snapshot.moles.find((mole) => mole.kind === 'bomb')!;
+    const bombResult = engine.whack(bomb.hole);
+    expect(bombResult.outcome).toBe('bomb');
+    expect(engine.snapshot.stats.bombs).toBe(before.bombs + 1);
+    expect(engine.snapshot.combo).toBe(0);
+
+    const normal = engine.snapshot.moles.find((mole) => mole.kind === 'normal');
+    if (normal) {
+      const hitResult = engine.whack(normal.hole);
+      expect(hitResult.outcome).toBe('hit');
+      expect(engine.snapshot.stats.hits).toBe(before.hits + 1);
+    }
+  });
+
+  it('announces the goal exactly once even when the completing hit is the last target', () => {
+    const engine = makeEngine(
+      {
+        holes: 4,
+        roundMs: 500,
+        baseSpawnMs: 100,
+        baseTtlMs: 100_000,
+        breatheMs: 0,
+        goldenChance: 1,
+        bombChance: 0,
+      },
+      goldenScript,
+    );
+    engine.start();
+    advanceToBell(engine, 500);
+
+    const goalEvents: GameEvent[] = [];
+    while (engine.snapshot.phase === 'playing') {
+      const target = engine.snapshot.moles[0];
+      if (!target) {
+        goalEvents.push(...engine.tick(16).filter((event) => event.type === 'goal'));
+        continue;
+      }
+      engine.whack(target.hole);
+      // The whack-time goal event is delivered on the next tick, which may also
+      // be the gameover tick when the board just emptied.
+      goalEvents.push(...engine.tick(16).filter((event) => event.type === 'goal'));
+    }
+
+    expect(engine.snapshot.phase).toBe('over');
+    expect(engine.snapshot.goal.done).toBe(true);
+    expect(goalEvents).toHaveLength(1);
+  });
+
+  it('delivers the goal event on the gameover tick when the last hit clears the board', () => {
+    const engine = makeEngine(
+      {
+        holes: 4,
+        roundMs: 500,
+        baseSpawnMs: 100,
+        baseTtlMs: 100_000,
+        // A 150 ms breathing gap yields exactly three spawns in the 500 ms
+        // regulation window, so golden3 completes on the very last board target.
+        breatheMs: 150,
+        goldenChance: 1,
+        bombChance: 0,
+      },
+      goldenScript,
+    );
+    engine.start();
+    advanceToBell(engine, 500);
+
+    expect(engine.snapshot.moles).toHaveLength(3);
+    expect(engine.snapshot.goal.done).toBe(false);
+
+    engine.whack(engine.snapshot.moles[0]!.hole); // first golden, still open
+    expect(engine.snapshot.goal.done).toBe(false);
+    engine.whack(engine.snapshot.moles[0]!.hole); // second, still open
+    expect(engine.snapshot.goal.done).toBe(false);
+    engine.whack(engine.snapshot.moles[0]!.hole); // completes golden3, board now empty
+    expect(engine.snapshot.goal.done).toBe(true);
+
+    // No event was lost: the single gameover tick still carries exactly one goal
+    // announcement, ahead of gameover, and it never fires a second time later.
+    const finalEvents = engine.tick(16);
+    const goalIndex = finalEvents.findIndex((event) => event.type === 'goal');
+    expect(goalIndex).toBeGreaterThanOrEqual(0);
+    expect(finalEvents.filter((event) => event.type === 'goal')).toHaveLength(1);
+    expect(finalEvents.some((event) => event.type === 'gameover')).toBe(true);
+    expect(goalIndex).toBeLessThan(finalEvents.findIndex((event) => event.type === 'gameover'));
+    expect(engine.tick(1_000).filter((event) => event.type === 'goal')).toHaveLength(0);
+    // The +20% bonus reflects the settle-window goldens on the final snapshot.
+    expect(engine.snapshot.finalScore).toBe(Math.round(engine.snapshot.score * 1.2));
+  });
+});
+
+describe('GameEngine — combo broken during the settle window', () => {
+  it('folds the accumulated streak length — including settle time — into the record', () => {
+    const values = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.01];
+    let cursor = 0;
+    const scripted = (): number => values[Math.min(cursor++, values.length - 1)]!;
+
+    const engine = makeEngine(
+      {
+        holes: 4,
+        roundMs: 500,
+        baseSpawnMs: 100,
+        baseTtlMs: 100_000,
+        breatheMs: 0,
+        goldenChance: 0,
+        bombChance: 0.5,
+      },
+      scripted,
+    );
+    engine.start();
+
+    // Build a combo in regulation time.
+    engine.tick(100);
+    const first = engine.snapshot.moles.find((mole) => mole.kind === 'normal')!;
+    engine.whack(first.hole);
+    engine.tick(100);
+    const second = engine.snapshot.moles.find((mole) => mole.kind === 'normal');
+    if (second) engine.whack(second.hole);
+    expect(engine.snapshot.combo).toBeGreaterThanOrEqual(1);
+
+    // Run the clock to the bell without breaking the streak (long ttls, no escapes).
+    while (engine.snapshot.elapsedMs < 500) engine.tick(16);
+    expect(engine.snapshot.phase).toBe('playing');
+    const runningAtBell = engine.snapshot.comboMs;
+    expect(runningAtBell).toBeGreaterThan(0);
+
+    // Let the streak age for 200 ms inside the settle window, then break it on a bomb.
+    engine.tick(200);
+    const bomb = engine.snapshot.moles.find((mole) => mole.kind === 'bomb');
+    expect(bomb).toBeDefined();
+    engine.whack(bomb!.hole);
+
+    // The broken streak's record keeps the 200 ms of settle time, while elapsedMs
+    // is still pinned at the regulation length.
+    expect(engine.snapshot.elapsedMs).toBe(500);
+    expect(engine.snapshot.combo).toBe(0);
+    expect(engine.snapshot.comboMs).toBe(runningAtBell + 200);
+  });
+
+  it('counts settle time when an escape breaks the combo', () => {
+    const engine = makeEngine({
+      holes: 4,
+      roundMs: 500,
+      baseSpawnMs: 100,
+      baseTtlMs: 700, // outlives the bell but not the settle window
+      breatheMs: 0,
+      goldenChance: 0,
+      bombChance: 0,
+    });
+    engine.start();
+
+    engine.tick(100);
+    engine.whack(engine.snapshot.moles[0]!.hole); // combo starts at active t=100
+    while (engine.snapshot.elapsedMs < 500) engine.tick(16);
+    expect(engine.snapshot.phase).toBe('playing');
+    expect(engine.snapshot.combo).toBeGreaterThan(0);
+
+    // The mole spawned at t≈100 with a 700 ms ttl escapes at active t≈800,
+    // i.e. roughly 300 ms into the settle window (frame alignment adds a bit).
+    let escaped = false;
+    while (engine.snapshot.phase === 'playing' && !escaped) {
+      escaped = engine.tick(16).some((event) => event.type === 'escape');
+    }
+    expect(escaped).toBe(true);
+    expect(engine.snapshot.combo).toBe(0);
+    expect(engine.snapshot.stats.escaped).toBeGreaterThan(0);
+    // The record keeps the settle time: it must exceed the 400 ms of streak life
+    // available before the bell (500 - 100), landing near the mole's full ttl.
+    expect(engine.snapshot.comboMs).toBeGreaterThan(400);
+    expect(engine.snapshot.comboMs).toBeLessThanOrEqual(850);
   });
 });
 

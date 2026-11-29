@@ -45,6 +45,13 @@ export class GameEngine {
   private bestCombo = 0;
   private level = 1;
   private elapsedMs = 0;
+  /**
+   * Total simulation time the round has actually run, including the post-bell
+   * settle window but excluding every paused interval. Unlike `elapsedMs` it
+   * keeps advancing while `timeUp` is true, so it can measure combos that run
+   * into the settle window.
+   */
+  private activeMs = 0;
   private moles: Mole[] = [];
   private spawnAccMs = 0;
   /** Milliseconds since the last spawn, for the 120 ms breathing rule. */
@@ -60,10 +67,16 @@ export class GameEngine {
   private timeUp = false;
   /** Time spent in that settle window, so it can never hang. */
   private settleMs = 0;
-  /** When the current combo started; -1 when no combo is running. */
+  /** When the current combo started on the active-time clock; -1 when idle. */
   private comboStartedMs = -1;
   /** Longest completed combo streak, in milliseconds (PRD §4.9 record #3). */
   private bestComboMs = 0;
+  /**
+   * Events produced outside `tick` (e.g. a goal completed by a whack during the
+   * settle window). Flushed at the start of the next tick so the event stream
+   * stays ordered and the goal can still be announced on the very last hit.
+   */
+  private pendingEvents: GameEvent[] = [];
 
   constructor(config: Partial<GameConfig> = {}, rng: RandomSource = Math.random) {
     this.config = createConfig(config);
@@ -89,7 +102,7 @@ export class GameEngine {
       finalScore: applyGoalBonus(this.score, progress.done, this.config.goalBonusRate),
       comboMs: Math.max(
         this.bestComboMs,
-        this.comboStartedMs >= 0 ? this.elapsedMs - this.comboStartedMs : 0,
+        this.comboStartedMs >= 0 ? this.activeMs - this.comboStartedMs : 0,
       ),
     };
   }
@@ -102,6 +115,7 @@ export class GameEngine {
     this.bestCombo = 0;
     this.level = 1;
     this.elapsedMs = 0;
+    this.activeMs = 0;
     this.moles = [];
     this.nextId = 1;
     this.stats = emptyStats();
@@ -114,6 +128,7 @@ export class GameEngine {
     this.settleMs = 0;
     this.comboStartedMs = -1;
     this.bestComboMs = 0;
+    this.pendingEvents = [];
     // R1: the first target must appear within 400 ms of the start input, so prime
     // the accumulator instead of waiting a full spawn interval.
     this.spawnAccMs = Math.max(0, spawnIntervalAt(1, this.config) - this.config.firstSpawnDelayMs);
@@ -139,7 +154,9 @@ export class GameEngine {
   tick(dtMs: number): GameEvent[] {
     if (this.phase !== 'playing') return [];
 
-    const events: GameEvent[] = [];
+    // A whack (or any other out-of-band state change) may have completed the
+    // goal since the last tick; surface that before this tick's own events.
+    const events = this.drainPendingEvents();
     const dt = Math.max(0, dtMs);
     if (dt === 0) return events;
 
@@ -147,6 +164,10 @@ export class GameEngine {
     // where already-exposed targets finish their ttl (R6).
     if (this.timeUp) this.settleMs += dt;
     else this.elapsedMs += dt;
+    // The active clock runs whenever the simulation runs — regulation time and
+    // settle window alike. Pauses never reach here, so paused time is excluded
+    // from combos automatically.
+    this.activeMs += dt;
     this.sinceSpawnMs += dt;
 
     // The bell closes spawning for the remainder of this tick, so no target can
@@ -193,11 +214,7 @@ export class GameEngine {
     }
 
     // 4. Goal completion, checked before gameover so the settling round keeps it.
-    const progress = this.goalProgressNow();
-    if (progress.done && !this.goalReached) {
-      this.goalReached = true;
-      events.push({ type: 'goal', goal: progress });
-    }
+    this.emitGoalIfReached(events);
 
     // 5. Regulation ends: stop spawning, keep whatever is on the board.
     if (atBell) {
@@ -261,13 +278,39 @@ export class GameEngine {
   /**
    * End the running combo and fold its length into the round record (PRD §4.9
    * keeps "longest combo streak" as one of the three personal records).
+   *
+   * Length is read from the active-time clock, so a combo that survives into
+   * the post-bell settle window is measured for its whole life while any paused
+   * interval stays excluded.
    */
   private breakCombo(): void {
     if (this.comboStartedMs >= 0) {
-      this.bestComboMs = Math.max(this.bestComboMs, this.elapsedMs - this.comboStartedMs);
+      this.bestComboMs = Math.max(this.bestComboMs, this.activeMs - this.comboStartedMs);
     }
     this.combo = 0;
     this.comboStartedMs = -1;
+  }
+
+  /** Return and clear events queued by out-of-band state changes (see whack). */
+  private drainPendingEvents(): GameEvent[] {
+    if (this.pendingEvents.length === 0) return [];
+    const queued = this.pendingEvents;
+    this.pendingEvents = [];
+    return queued;
+  }
+
+  /**
+   * Fire the goal event exactly once. When called from a whack the event is
+   * queued for the next tick so `whack` keeps its synchronous return shape; the
+   * `goalReached` guard makes the tick-time and whack-time paths mutually
+   * exclusive, so the announcement can never repeat.
+   */
+  private emitGoalIfReached(events: GameEvent[]): void {
+    const progress = this.goalProgressNow();
+    if (progress.done && !this.goalReached) {
+      this.goalReached = true;
+      events.push({ type: 'goal', goal: progress });
+    }
   }
 
   private scoreHit(mole: Mole): WhackResult {
@@ -277,10 +320,11 @@ export class GameEngine {
       const points = pointsFor('bomb', 1, this.config);
       // Review #13: clamping to 0 is the whole story — later hits keep adding from 0.
       this.score = Math.max(0, this.score + points);
+      this.queueGoalIfReached();
       return { outcome: 'bomb', points, combo: 0, multiplier: 1, mole };
     }
 
-    if (this.combo === 0) this.comboStartedMs = this.elapsedMs;
+    if (this.combo === 0) this.comboStartedMs = this.activeMs;
     this.combo += 1;
     this.bestCombo = Math.max(this.bestCombo, this.combo);
     const multiplier = multiplierFor(this.combo, this.config);
@@ -290,6 +334,12 @@ export class GameEngine {
     if (mole.kind === 'golden') this.stats.golden += 1;
     else this.stats.hits += 1;
 
+    // Stats and score changed, so a whack — including one landing in the
+    // post-bell settle window — may complete the round goal. Detect it here in
+    // case no further tick runs before the round settles (e.g. this was the last
+    // target on the board).
+    this.queueGoalIfReached();
+
     return {
       outcome: mole.kind === 'golden' ? 'golden' : 'hit',
       points,
@@ -297,6 +347,16 @@ export class GameEngine {
       multiplier,
       mole,
     };
+  }
+
+  /**
+   * Whack-time counterpart of the tick-time goal check. The goal event is
+   * queued instead of returned so `whack` stays a pure WhackResult; the
+   * `goalReached` guard inside `emitGoalIfReached` still guarantees a single
+   * announcement per round.
+   */
+  private queueGoalIfReached(): void {
+    this.emitGoalIfReached(this.pendingEvents);
   }
 
   private spawnOne(): Mole | null {
