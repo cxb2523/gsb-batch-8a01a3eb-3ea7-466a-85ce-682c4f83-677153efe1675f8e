@@ -1,14 +1,15 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Play, Square, Save, Sparkles, Music2, Drum, Waves, Volume2, VolumeX, Download, FileMusic, PlayCircle, Zap } from "lucide-react";
-import { useJamEngine, SOUND_PRESETS, type MixerChannel } from "../hooks/useJamEngine";
+import { useJamEngine, SOUND_PRESETS, type MixerChannel, type MixerState } from "../hooks/useJamEngine";
 import { usePresence } from "../hooks/usePresence";
+import { useJamExport } from "../hooks/useJamExport";
+import { snapshotMixer } from "../lib/mixer";
+import { midiTrackCount } from "../lib/exportMidi";
 import { getSocket } from "../lib/socket";
 import { api, apiErrorMessage } from "../lib/api";
 import { VUMeter } from "../components/VUMeter";
 import { AudioVisualizer } from "../components/AudioVisualizer";
 import { ChatPanel } from "../components/ChatPanel";
-import { renderJamToWav } from "../lib/renderJamToWav";
-import { buildJamMidi } from "../lib/exportMidi";
 
 export default function Studio() {
   const { isPlaying, params, start, stop, setParams, getAnalyser, mixer, setChannelVolume, toggleChannelMute } =
@@ -23,9 +24,14 @@ export default function Studio() {
   const [exportState, setExportState] = useState<"idle" | "exporting" | "done" | "error">("idle");
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportUrl, setExportUrl] = useState<string | null>(null);
-  const [wavRendering, setWavRendering] = useState(false);
-  const [wavError, setWavError] = useState<string | null>(null);
-  const [wavPreviewUrl, setWavPreviewUrl] = useState<string | null>(null);
+  const {
+    wavPreviewUrl,
+    wavRendering,
+    wavError,
+    renderWav,
+    downloadWav,
+    downloadMidi,
+  } = useJamExport();
 
   useEffect(() => {
     const socket = getSocket();
@@ -34,15 +40,6 @@ export default function Studio() {
       socket.emit("leave-jam-room");
     };
   }, []);
-
-  // Revoke the rendered-audio object URL when navigating away from the
-  // Studio — otherwise it stays alive in memory for the rest of the tab's
-  // life even though nothing can play it anymore.
-  useEffect(() => {
-    return () => {
-      if (wavPreviewUrl) URL.revokeObjectURL(wavPreviewUrl);
-    };
-  }, [wavPreviewUrl]);
 
   async function handleSave() {
     if (!title.trim()) {
@@ -61,47 +58,24 @@ export default function Studio() {
     }
   }
 
-  function downloadBlob(blob: Blob, filename: string) {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    a.click();
-    // Revoke on a delay rather than immediately — some browsers cancel the
-    // download if the object URL is revoked before the click is processed.
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  // Each handler freezes the mixer/params *before* starting any work, so
+  // adjustments made after the export begins (or while several rapid
+  // clicks race) never leak into the file. The mixer snapshot is what both
+  // the WAV graph and the MIDI track set are built from.
+  function mixerSnapshot(): MixerState {
+    return snapshotMixer(mixer);
   }
 
-  async function handleRenderWav() {
-    setWavRendering(true);
-    setWavError(null);
-    try {
-      const blob = await renderJamToWav(params, mixer, 8);
-      // Revoke the previous preview URL before creating a new one, so
-      // re-rendering repeatedly doesn't leak object URLs for the life of
-      // the tab.
-      setWavPreviewUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return URL.createObjectURL(blob);
-      });
-    } catch (err) {
-      setWavError(err instanceof Error ? err.message : "Could not render audio");
-    } finally {
-      setWavRendering(false);
-    }
+  function handleRenderWav() {
+    void renderWav({ params, mixer: mixerSnapshot(), bars: 8 });
   }
 
   function handleDownloadWav() {
-    if (!wavPreviewUrl) return;
-    const a = document.createElement("a");
-    a.href = wavPreviewUrl;
-    a.download = `${title || "crowdstudio-jam"}.wav`;
-    a.click();
+    downloadWav(`${title || "crowdstudio-jam"}.wav`);
   }
 
   function handleDownloadMidi() {
-    const blob = buildJamMidi(params, 8);
-    downloadBlob(blob, `${title || "crowdstudio-jam"}.mid`);
+    downloadMidi({ params, mixer: mixerSnapshot(), bars: 8 }, `${title || "crowdstudio-jam"}.mid`);
   }
 
   async function handleExport() {
@@ -313,7 +287,7 @@ export default function Studio() {
             className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-white/15 bg-white/5 py-2.5 text-sm font-semibold text-white transition-all hover:border-primary hover:text-primary hover:bg-primary/10"
           >
             <FileMusic size={15} />
-            Download MIDI (4 Tracks)
+            Download MIDI ({midiTrackCount(mixer)} Tracks)
           </button>
         </div>
       </div>

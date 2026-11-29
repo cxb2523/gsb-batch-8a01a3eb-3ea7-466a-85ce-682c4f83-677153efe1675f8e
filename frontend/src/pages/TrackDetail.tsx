@@ -5,6 +5,7 @@ import { api, apiErrorMessage } from "../lib/api";
 import { useAuthStore } from "../stores/authStore";
 import { LiveVoting } from "../components/LiveVoting";
 import { renderJamToWav } from "../lib/renderJamToWav";
+import { snapshotMixer } from "../lib/mixer";
 import { DEFAULT_MIXER, type JamParams } from "../hooks/useJamEngine";
 
 interface Track {
@@ -97,7 +98,10 @@ export default function TrackDetail() {
     if (!track?.jamConfig) return;
     setRenderingJam(true);
     try {
-      const blob = await renderJamToWav(track.jamConfig, DEFAULT_MIXER, 8);
+      // A saved track has no live mixer, so render it through the default
+      // channel balances — snapshotted like any other export so a later
+      // change to DEFAULT_MIXER can't alter an in-flight render.
+      const blob = await renderJamToWav(track.jamConfig, { mixer: snapshotMixer(DEFAULT_MIXER), bars: 8 });
       const url = URL.createObjectURL(blob);
       setJamAudioUrl(url);
       api.post(`/tracks/${track.id}/play`).then(({ data }) => {

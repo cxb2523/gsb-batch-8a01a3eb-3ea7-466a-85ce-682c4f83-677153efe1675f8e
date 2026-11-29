@@ -197,7 +197,9 @@ parts — drums, bass, pads, lead — a real volume fader and mute button,
 wired to an actual `Tone.Volume` node inserted into that instrument's
 signal chain (not a cosmetic slider). This is what "editing" the live
 arrangement actually means here: you can mute the drums, bring the lead
-down, etc., while it's playing.
+down, etc., while it's playing. The same mixer state is snapshotted when
+you export, so your WAV and MIDI files reflect what you actually heard —
+see [DAW export](#daw-export-wav--midi) below.
 
 ## Tests
 
@@ -206,9 +208,9 @@ Both apps have real tests — not placeholders.
 ```bash
 cd backend && npm test    # 19 tests: auth validation, JWT rejection, like
                            # toggling, 404/rate-limit/malformed-JSON handling
-cd frontend && npm test   # 13 tests: error-message extraction, auth
-                           # hydration race condition, RequireAuth redirect
-                           # timing
+cd frontend && npm test   # error-message extraction, auth hydration race,
+                           # leaderboard/feed rendering, MIDI/WAV export,
+                           # mixer-snapshot export safety
 ```
 
 Backend tests mock Prisma (fast, no DB needed locally). CI additionally
@@ -313,7 +315,7 @@ their DAW, so that's what this implements, for real:
   unit-tested function (`__tests__/export.test.ts`) rather than an external
   library, since the format itself is simple and well-specified.
 - **MIDI** (`lib/exportMidi.ts`, via `midi-writer-js`) exports real,
-  editable note events on three tracks (pads/chords, bass, and a
+  editable note events on up to three tracks (pads/chords, bass, and a
   deterministic melodic guide) — not audio, actual notes a producer can
   rewrite, quantize, or reassign instruments to in their DAW. It's
   deliberately deterministic rather than trying to "record" the live
@@ -323,6 +325,38 @@ their DAW, so that's what this implements, for real:
 - Both are pure client-side, no backend or API key required, and reuse the
   exact same chord/scale logic (`SCALES`, `buildTriad`) already tested for
   the live engine, so what you download matches what you heard.
+
+### Exports follow the mixer
+
+Both exports are driven by the **same mixer snapshot** the user had when
+they pressed the button, and they honor mute the same way:
+
+- **WAV** renders a muted channel's `Tone.Volume` at `-Infinity` dB, so it
+  contributes no samples — including no reverb/delay send. Muting every
+  channel yields a digitally silent file.
+- **MIDI** omits a muted pads/bass/lead channel entirely: no note events
+  *and no empty instrument track*. (Drums have no MIDI representation —
+  the export has always been a note/arrangement export — so muting drums
+  leaves the MIDI file unchanged rather than emitting an empty track.)
+  Muting every represented channel produces a header-only file with zero
+  tracks. Tempo is written onto the first surviving track, so muting pads
+  no longer loses the BPM.
+- The snapshot is taken **synchronously at click time** (`lib/mixer.ts` →
+  `snapshotMixer`), so dragging a fader or toggling mute while an async
+  render is still running cannot change the file that comes out.
+- Async safety (`hooks/useJamExport.ts`): rapid repeated WAV clicks
+  supersede one another — only the newest render's result is used, older
+  in-flight renders are aborted, and the superseded preview object URL is
+  revoked. Unmounting the Studio mid-render aborts the render and writes no
+  state afterwards.
+
+> Note: the offline render now drives the *offline* context's Transport
+> (`Tone.Offline(({ transport }) => …)`), not the deprecated module-level
+> `Tone.Transport`. The latter is pinned to the live context at import time,
+> so the previous code scheduled the arrangement on a transport the offline
+> render never started — producing a silent WAV in real browsers. Fixed as
+> part of this work.
+
 
 ## No login wall — automatic guest identity
 
