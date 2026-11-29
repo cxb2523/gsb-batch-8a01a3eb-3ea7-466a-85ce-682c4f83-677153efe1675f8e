@@ -86,6 +86,10 @@ const AkwamBulkDownloadModal: React.FC<Props> = ({
   };
 
   const handleDownload = async () => {
+    // Guard against double taps: a second press while the first batch is
+    // still resolving would otherwise queue every episode twice.
+    if (loading || done) return;
+
     const toDownload = scope === 'all'
       ? episodes
       : episodes.filter(ep => selected.has(ep.number));
@@ -94,27 +98,37 @@ const AkwamBulkDownloadModal: React.FC<Props> = ({
 
     setLoading(true);
     try {
-      // FIX: await all promises so startDownload fully completes (writes to
-      // storage + fires notify()) before the modal closes and the downloads
-      // screen tries to read the list. The old fire-and-forget meant the modal
-      // closed before anything was ever saved.
-      await Promise.all(
+      // Resolve all links first, then hand them to startDownload together.
+      // startDownload itself de-duplicates per episode, so even if the same
+      // episode is resolved twice only one row and one task are created.
+      const resolved = await Promise.all(
         toDownload.map(async ep => {
           const src = pickSource(ep, selQuality);
-          if (!src) return;
+          if (!src) return null;
           const epItem: ContentItem = { ...item, Title: ep.title };
           try {
             const mp4 = await resolveAkwamDownloadLink(src.download_url);
-            await startDownload(epItem, mp4, selQuality, item.id, item.Title);
+            return {epItem, mp4};
           } catch (e) {
             console.warn('[BulkDownload] ep error:', ep.number, e);
+            return null;
           }
-        })
+        }),
       );
+
+      const ready = resolved.filter((r): r is {epItem: ContentItem; mp4: string} => !!r);
+      await Promise.all(
+        ready.map(({epItem, mp4}) =>
+          startDownload(epItem, mp4, selQuality, item.id, item.Title).catch(e => {
+            console.warn('[BulkDownload] start error:', epItem.Title, e);
+          }),
+        ),
+      );
+
       if (Platform.OS === 'android') {
-        ToastAndroid.show(`✓ تمت إضافة ${toDownload.length} حلقة للتحميل`, ToastAndroid.SHORT);
+        ToastAndroid.show(`✓ تمت إضافة ${ready.length} حلقة للتحميل`, ToastAndroid.SHORT);
       } else {
-        Alert.alert('', `✓ تمت إضافة ${toDownload.length} حلقة للتحميل\nAdded ${toDownload.length} episode${toDownload.length !== 1 ? 's' : ''} to downloads`, [{text: 'OK', style: 'default'}]);
+        Alert.alert('', `✓ تمت إضافة ${ready.length} حلقة للتحميل\nAdded ${ready.length} episode${ready.length !== 1 ? 's' : ''} to downloads`, [{text: 'OK', style: 'default'}]);
       }
       setDone(true);
       setTimeout(() => {

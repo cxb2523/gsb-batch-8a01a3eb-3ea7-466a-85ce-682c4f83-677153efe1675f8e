@@ -18,26 +18,11 @@ import {
   retryDownload,
   openHlsApp,
 } from '../services/downloadService';
-
-// ── Types ──────────────────────────────────────────────────────────────────
-
-/** A standalone single download (movie / single episode) */
-type SingleEntry = { kind: 'single'; item: DownloadItem };
-
-/** A grouped series card — multiple episodes under one series */
-type GroupEntry = {
-  kind: 'group';
-  seriesId: string;
-  seriesTitle: string;
-  imageUrl: string;
-  episodes: DownloadItem[];
-  totalProgress: number;   // 0-1 weighted average
-  totalBytes?: number;
-  downloadedBytes?: number;
-  overallStatus: DownloadItem['status'];
-};
-
-type ListEntry = SingleEntry | GroupEntry;
+import {
+  buildEntries,
+  GroupEntry,
+  ListEntry,
+} from '../utils/downloadGrouping';
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -47,61 +32,6 @@ const formatBytes = (bytes?: number) => {
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 };
-
-function buildEntries(downloads: DownloadItem[]): ListEntry[] {
-  const groups = new Map<string, DownloadItem[]>();
-  const singles: DownloadItem[] = [];
-
-  for (const d of downloads) {
-    if (d.seriesId) {
-      const arr = groups.get(d.seriesId) || [];
-      arr.push(d);
-      groups.set(d.seriesId, arr);
-    } else {
-      singles.push(d);
-    }
-  }
-
-  const groupEntries: GroupEntry[] = [];
-  groups.forEach((eps, seriesId) => {
-    const totalBytes = eps.reduce((s, e) => s + (e.totalBytes || 0), 0);
-    const downloadedBytes = eps.reduce((s, e) => s + (e.downloadedBytes || 0), 0);
-    const totalProgress = eps.length > 0
-      ? eps.reduce((s, e) => s + (e.progress || 0), 0) / eps.length
-      : 0;
-    // Overall status: if any downloading → downloading, any failed → failed, all completed → completed, etc.
-    const statuses = eps.map(e => e.status);
-    let overallStatus: DownloadItem['status'] = 'completed';
-    if (statuses.some(s => s === 'downloading')) overallStatus = 'downloading';
-    else if (statuses.some(s => s === 'paused')) overallStatus = 'paused';
-    else if (statuses.some(s => s === 'failed')) overallStatus = 'failed';
-    else if (statuses.some(s => s === 'pending')) overallStatus = 'pending';
-
-    groupEntries.push({
-      kind: 'group',
-      seriesId,
-      seriesTitle: eps[0].seriesTitle || eps[0].title,
-      imageUrl: eps[0].imageUrl,
-      episodes: eps,
-      totalProgress,
-      totalBytes: totalBytes || undefined,
-      downloadedBytes: downloadedBytes || undefined,
-      overallStatus,
-    });
-  });
-
-  const singleEntries: SingleEntry[] = singles.map(item => ({kind: 'single', item}));
-
-  // Sort by newest first (use first episode timestamp for groups)
-  const allEntries: ListEntry[] = [...groupEntries, ...singleEntries];
-  allEntries.sort((a, b) => {
-    const tsA = a.kind === 'single' ? a.item.timestamp : a.episodes[0].timestamp;
-    const tsB = b.kind === 'single' ? b.item.timestamp : b.episodes[0].timestamp;
-    return tsB - tsA;
-  });
-
-  return allEntries;
-}
 
 function statusColor(status: DownloadItem['status']) {
   switch (status) {
@@ -161,7 +91,9 @@ export const DownloadsScreen: React.FC = () => {
       [
         {text: t('cancel'), style: 'cancel'},
         {text: t('delete'), style: 'destructive', onPress: () => {
-          group.episodes.forEach(ep => deleteDownload(ep.id));
+          // Delete all episodes together; each call removes its row from
+          // storage synchronously, so the group disappears as one unit.
+          Promise.all(group.episodes.map(ep => deleteDownload(ep.id))).catch(() => {});
         }},
       ],
     );
@@ -172,9 +104,9 @@ export const DownloadsScreen: React.FC = () => {
       case 'completed':
         if (item.localPath) navigation.navigate('Player', {url: item.localPath, title: item.title});
         break;
-      case 'downloading': pauseDownload(item.id); break;
-      case 'paused': resumeDownload(item.id); break;
-      case 'failed': retryDownload(item.id); break;
+      case 'downloading': pauseDownload(item.id).catch(() => {}); break;
+      case 'paused': resumeDownload(item.id).catch(() => {}); break;
+      case 'failed': retryDownload(item.id).catch(() => {}); break;
     }
   };
 
