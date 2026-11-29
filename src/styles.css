@@ -68,6 +68,13 @@ code {
   cursor: grab;
 }
 
+/* a tower under the cursor; set from React state in CityScene, so clearing the
+   hover (Esc, blank click, unmount) always removes it. Declared before :active
+   so a drag still shows the grabbing cursor. */
+.scene canvas.is-pointer {
+  cursor: pointer;
+}
+
 .scene canvas:active {
   cursor: grabbing;
 }

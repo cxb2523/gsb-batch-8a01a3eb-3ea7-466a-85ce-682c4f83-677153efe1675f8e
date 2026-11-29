@@ -3,7 +3,8 @@ import catalogJson from "./data/blogs.json";
 import type { Blog, Catalog } from "../shared/blogs";
 import { buildCity } from "./lib/layout";
 import type { CityBuilding } from "./lib/types";
-import CityScene, { type FocusTarget } from "./scene/CityScene";
+import CityScene from "./scene/CityScene";
+import { commandFor, IDLE_SELECTION, markDrift, planSelection, type CameraCommandSpec, type SelectionState } from "./lib/selection";
 import Hud from "./ui/Hud";
 import BlogPanel from "./ui/BlogPanel";
 import Directory from "./ui/Directory";
@@ -14,36 +15,46 @@ export default function App() {
   const city = useMemo(() => buildCity(catalog.blogs), []);
   const byId = useMemo(() => new Map(city.buildings.map((b) => [b.blog.id, b])), [city]);
 
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // selectedId and command move together: the command's token is what the
+  // camera chain uses to cancel any older flight.
+  const [selection, setSelection] = useState<SelectionState>(IDLE_SELECTION);
+  const [command, setCommand] = useState<CameraCommandSpec | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
-  const [focus, setFocus] = useState<FocusTarget | null>(null);
-  const [homeToken, setHomeToken] = useState(0);
   const [dirOpen, setDirOpen] = useState(false);
   const [pointer, setPointer] = useState({ x: 0, y: 0 });
 
-  const tokenRef = useRef(0);
+  // Mirror of `selection` that is updated synchronously, so two clicks in the
+  // same tick each see the previous one (and produce distinct tokens).
+  const selectionRef = useRef<SelectionState>(IDLE_SELECTION);
 
-  const selected = selectedId ? (byId.get(selectedId) ?? null) : null;
+  const selected = selection.id ? (byId.get(selection.id) ?? null) : null;
   const hovered = hoveredId ? (byId.get(hoveredId) ?? null) : null;
 
-  const flyTo = useCallback((b: CityBuilding) => {
-    tokenRef.current += 1;
-    setFocus({ x: b.x, z: b.z, h: b.h, token: tokenRef.current });
+  // Update the selection and, in the same render, the camera command.
+  const runSelection = useCallback((id: string | null) => {
+    const prev = selectionRef.current;
+    const next = planSelection(prev, id, prev.token + 1);
+    if (!next) return; // the same tower clicked again: no new flight
+    selectionRef.current = next;
+    setSelection(next);
+    setCommand(commandFor(next));
   }, []);
 
   const select = useCallback(
     (b: CityBuilding | null) => {
-      setSelectedId(b ? b.blog.id : null);
-      if (b) flyTo(b);
-      // deselecting hands the orbit centre back to the middle of the city
-      else setHomeToken((t) => t + 1);
+      runSelection(b ? b.blog.id : null);
     },
-    [flyTo],
+    [runSelection],
   );
 
   const random = useCallback(() => {
     const pool = city.buildings;
-    const pick = pool[Math.floor(Math.random() * pool.length)];
+    if (!pool.length) return;
+    // picking the tower already selected would be swallowed by the
+    // "same tower twice" rule, so choose from the other towers
+    const current = selectionRef.current.id;
+    const choices = current ? pool.filter((b) => b.blog.id !== current) : pool;
+    const pick = choices[Math.floor(Math.random() * choices.length)];
     if (pick) select(pick);
   }, [city.buildings, select]);
 
@@ -55,6 +66,16 @@ export default function App() {
     },
     [byId, select],
   );
+
+  // the visitor grabbed the camera during the flight to the selected tower:
+  // the card stays, but a later click on the same tower may fly back
+  const onTakeover = useCallback(() => {
+    const prev = selectionRef.current;
+    const next = markDrift(prev);
+    if (next === prev) return;
+    selectionRef.current = next;
+    setSelection(next);
+  }, []);
 
   // tooltip follows the pointer
   useEffect(() => {
@@ -74,17 +95,22 @@ export default function App() {
     };
   }, [hovered]);
 
+  // Esc: close overlays and end the whole chain — flight freezes where it is,
+  // card, beam, hover wireframe and pointer cursor are all cleared.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setDirOpen(false);
-        select(null);
+        // dropping the hover state as well releases the pointer cursor; it
+        // comes back on the next real pointer move over a tower
+        setHoveredId(null);
+        runSelection(null);
       }
       if (e.key === "r" && !e.metaKey && !e.ctrlKey && document.activeElement?.tagName !== "INPUT") random();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [random, select]);
+  }, [random, runSelection]);
 
   return (
     <div className="app">
@@ -93,10 +119,10 @@ export default function App() {
           layout={city}
           selected={selected}
           hovered={hovered}
-          focus={focus}
-          homeToken={homeToken}
+          command={command}
           onHover={(b) => setHoveredId(b ? b.blog.id : null)}
           onSelect={select}
+          onTakeover={onTakeover}
         />
       </div>
 

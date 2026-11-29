@@ -9,14 +9,13 @@ import { Roundabout, Traffic } from "./Downtown";
 import { Ground, Moon, PALETTE, Sky } from "./Backdrop";
 import type { CityBuilding, CityLayout } from "../lib/types";
 import { useReducedMotion } from "../lib/usePresence";
+import { CameraChain, focusShot, type CameraPose } from "../lib/cameraChain";
+import { setPointerCursor } from "../lib/cursor";
+import { disposeAll } from "../lib/disposal";
+import type { CameraCommandSpec } from "../lib/selection";
 
-export interface FocusTarget {
-  x: number;
-  z: number;
-  h: number;
-  /** bump to re-trigger the same focus */
-  token: number;
-}
+/** the single command shape App emits; kept here so the scene owns its props */
+export type CameraCommand = CameraCommandSpec;
 
 interface Home {
   pos: THREE.Vector3;
@@ -55,9 +54,14 @@ function homeFor(layout: CityLayout): Home {
 }
 
 // Camera. Same model as git-city: a map-style OrbitControls whose pivot is
-// wherever you last panned to, and a fixed-rate eased tween (not a spring) for
-// flying to a tower. Panning, orbiting and zooming all write that pivot, so the
-// view is never locked to the middle of the city.
+// wherever you last panned to, plus a fixed-rate eased tween (not a spring)
+// for flying to a tower. Panning, orbiting and zooming all write that pivot,
+// so the view is never locked to the middle of the city.
+//
+// Every camera move now goes through one CameraChain (src/lib/cameraChain.ts):
+// a new token replaces whatever was in flight, and a user gesture also cancels
+// it on the current frame. There is no longer a second tween that could fight
+// the first.
 const TWEEN_RATE = 0.7; // builds the same 1.4s flight as the reference
 const ZOOM_MAX_FACTOR = 1.7; // how far out you may pull from the default view
 const MAX_TILT = Math.PI / 2.1;
@@ -68,19 +72,23 @@ const AUTO_ROTATE_SPEED = 0.15;
 // skyline fills the frame, and the wide view is one wheel-spin away.
 const OPEN_DISTANCE = 0.8;
 
-interface Flight {
-  active: boolean;
-  t: number;
-  fromPos: THREE.Vector3;
-  fromLook: THREE.Vector3;
-  toPos: THREE.Vector3;
-  toLook: THREE.Vector3;
+interface RigProps {
+  command: CameraCommand | null;
+  target: CityBuilding | null;
+  home: Home;
+  buildings: CityBuilding[];
+  onTakeover: () => void;
 }
 
-function Rig({ focus, homeToken, home }: { focus: FocusTarget | null; homeToken: number; home: Home }) {
+function Rig({ command, target, home, buildings, onTakeover }: RigProps) {
   const controls = useRef<OrbitControlsImpl | null>(null);
-  const { camera } = useThree();
+  const { camera, gl, scene } = useThree();
   const reduce = useReducedMotion();
+  const chain = useMemo(() => new CameraChain(TWEEN_RATE), []);
+  // the city stops turning on its own the moment the visitor takes the camera
+  const userMoved = useRef(false);
+  // set when a flight finished by itself; the next frame may re-enable idle turn
+  const settling = useRef(false);
 
   // Seed the pivot from `home` once. This is done here instead of through the
   // `target` prop: drei would then hand the controls the very Vector3 that
@@ -108,88 +116,167 @@ function Rig({ focus, homeToken, home }: { focus: FocusTarget | null; homeToken:
     t.set(nx, ny, nz);
     ctl.update();
   };
-  const flight = useRef<Flight>({
-    active: false,
-    t: 1,
-    fromPos: new THREE.Vector3(),
-    fromLook: new THREE.Vector3(),
-    toPos: new THREE.Vector3(),
-    toLook: new THREE.Vector3(),
-  });
-  // the city stops turning on its own the moment the visitor takes the camera
-  const userMoved = useRef(false);
 
-  const fly = (toPos: THREE.Vector3, toLook: THREE.Vector3) => {
+  /** the camera and the orbit pivot as they are this frame */
+  const readPose = (): CameraPose => {
     const ctl = controls.current;
-    if (!ctl) return;
-    const f = flight.current;
-    f.fromPos.copy(camera.position);
-    f.fromLook.copy(ctl.target);
-    f.toPos.copy(toPos);
-    f.toLook.copy(toLook);
-    f.t = 0;
-    f.active = true;
-    ctl.autoRotate = false;
+    return {
+      pos: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
+      look: ctl
+        ? { x: ctl.target.x, y: ctl.target.y, z: ctl.target.z }
+        : { x: 0, y: 0, z: 0 },
+    };
   };
 
-  const snap = (toPos: THREE.Vector3, toLook: THREE.Vector3) => {
+  /** write a pose back to the camera and the pivot, once */
+  const applyPose = (pose: CameraPose) => {
     const ctl = controls.current;
     if (!ctl) return;
-    camera.position.copy(toPos);
-    ctl.target.copy(toLook);
+    camera.position.set(pose.pos.x, pose.pos.y, pose.pos.z);
+    ctl.target.set(pose.look.x, pose.look.y, pose.look.z);
     ctl.update();
   };
 
-  // ← a tower
+  // Dev-only read-only handle for the browser checks (scripts + verify).
+  // It is stripped from production builds and exposes no behaviour.
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    const probe = {
+      camera: () => ({ x: camera.position.x, y: camera.position.y, z: camera.position.z }),
+      target: () => {
+        const c = controls.current;
+        return c ? { x: c.target.x, y: c.target.y, z: c.target.z } : null;
+      },
+      flying: () => chain.isFlying,
+      // where a tower's centre currently projects on screen (for browser checks)
+      screenOf: (key: string) => {
+        const b = buildings.find((x) => x.blog.id === key) ?? buildings.find((x) => x.blog.name === key);
+        if (!b) return null;
+        const v = new THREE.Vector3(b.x, b.h * 0.5, b.z);
+        v.project(camera);
+        const rect = gl.domElement.getBoundingClientRect();
+        return {
+          x: (v.x * 0.5 + 0.5) * rect.width,
+          y: (-v.y * 0.5 + 0.5) * rect.height,
+          visible: v.z < 1 && Math.abs(v.x) <= 1 && Math.abs(v.y) <= 1,
+        };
+      },
+      counts: () => {
+        let beams = 0;
+        let wire = 0;
+        let rings = 0;
+        scene.traverse((o) => {
+          if (!(o as THREE.Mesh).isMesh) return;
+          const mesh = o as THREE.Mesh;
+          const g = mesh.geometry?.type;
+          const m = mesh.material as THREE.Material & { wireframe?: boolean };
+          if (m?.type === "ShaderMaterial" && g === "CylinderGeometry") beams++;
+          if (m?.wireframe) wire++;
+          if (g === "RingGeometry") rings++;
+        });
+        return { beams, wire, rings };
+      },
+    };
+    (window as unknown as { __cameraProbe?: typeof probe }).__cameraProbe = probe;
+    return () => {
+      delete (window as unknown as { __cameraProbe?: typeof probe }).__cameraProbe;
+    };
+  }, [camera, chain, scene, buildings, gl]);
+
+  // ← every selection change arrives here as one command
   useEffect(() => {
     const ctl = controls.current;
-    if (!focus || !ctl) return;
+    if (!command || !ctl) return;
 
-    // Stand outside the tower, on the side facing away from downtown, and look
-    // back at its face. Distance follows the tower's height, since ours range
-    // from a 14-unit dead blog to a 342-unit landmark.
-    const k = Math.min(1.9, Math.max(0.62, focus.h / 110));
-    const isMobile = window.innerWidth < 640;
-    const dist = (isMobile ? 300 : 180) * k;
-    const camH = (isMobile ? 200 : 120) * k;
+    if (command.kind === "cancel") {
+      // Esc / a blank click: freeze the flight where it currently is. This is
+      // not a "fly home" — the camera must not jump, and nothing is applied
+      // on top of the frame the visitor is looking at.
+      if (chain.cancelWith(command.token)) applyPose(chain.pose());
+      return;
+    }
 
-    const len = Math.hypot(focus.x, focus.z);
-    const nx = len > 1 ? focus.x / len : 0.707;
-    const nz = len > 1 ? focus.z / len : 0.707;
+    // command.kind === "focus"
+    if (!target) return; // the tower went away; nothing to fly to
+    const shot = focusShot(target, { mobile: window.innerWidth < 640 });
 
-    const toPos = new THREE.Vector3(focus.x + nx * dist, focus.h + camH, focus.z + nz * dist);
-    const toLook = new THREE.Vector3(focus.x, Math.max(0, focus.h + 15), focus.z);
+    // a stale or repeated command is refused; a fresh one replaces the flight
+    if (!chain.start(command.token, shot, readPose(), reduce)) return;
+    // apply immediately: an eased flight starts at the same frame, and a
+    // reduced-motion command must land this very frame
+    applyPose(chain.pose());
+    ctl.autoRotate = false;
+  }, [command, target, reduce, chain]);
 
-    if (reduce) snap(toPos, toLook);
-    else fly(toPos, toLook);
-  }, [focus, camera, reduce]);
-
-  // ← leaving a tower: hand the pivot back to the middle of town, view unchanged
+  // Esc freezes an in-flight move in this same tick, before the parent's Esc
+  // handler issues the follow-up "cancel" command. That ordering matters: the
+  // flight stops at the current frame instead of snapping back to its origin,
+  // and the command that follows finds nothing left to cancel.
   useEffect(() => {
-    if (!homeToken) return;
-    const ctl = controls.current;
-    if (!ctl) return;
-    if (reduce) snap(camera.position.clone(), home.target);
-    else fly(camera.position.clone(), home.target);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [homeToken]);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || !chain.isFlying) return;
+      applyPose(chain.cancel());
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [chain]);
+
+  // Taking the camera: a drag that actually moves, or any wheel zoom, ends the
+  // flight on the spot. A plain click (selecting a tower, or the empty sky) is
+  // not a takeover — a few pixels of pointer jitter must not count either — so
+  // clicks fall through to the selection handlers instead of cancelling.
+  useEffect(() => {
+    const el = gl.domElement;
+    let down: { x: number; y: number } | null = null;
+
+    const takeover = () => {
+      if (!chain.isFlying) return;
+      applyPose(chain.cancel()); // freeze where the flight is; nothing later re-applies it
+      userMoved.current = true;
+      onTakeover();
+    };
+
+    const onDown = (e: PointerEvent) => {
+      down = { x: e.clientX, y: e.clientY };
+    };
+    const onMove = (e: PointerEvent) => {
+      if (!down) return;
+      if (Math.hypot(e.clientX - down.x, e.clientY - down.y) <= 3) return;
+      takeover();
+    };
+    const onUp = () => {
+      down = null;
+    };
+    const onWheel = () => takeover();
+
+    el.addEventListener("pointerdown", onDown);
+    el.addEventListener("pointermove", onMove);
+    el.addEventListener("pointerup", onUp);
+    el.addEventListener("pointercancel", onUp);
+    el.addEventListener("wheel", onWheel, { passive: true });
+    return () => {
+      el.removeEventListener("pointerdown", onDown);
+      el.removeEventListener("pointermove", onMove);
+      el.removeEventListener("pointerup", onUp);
+      el.removeEventListener("pointercancel", onUp);
+      el.removeEventListener("wheel", onWheel);
+    };
+  }, [gl, chain, onTakeover]);
 
   useFrame((_, delta) => {
     const ctl = controls.current;
     if (!ctl) return;
-    const f = flight.current;
-    if (f.active) {
-      f.t = Math.min(1, f.t + delta * TWEEN_RATE);
-      // ease-out cubic, exactly the reference curve
-      const e = 1 - Math.pow(1 - f.t, 3);
-      camera.position.lerpVectors(f.fromPos, f.toPos, e);
-      ctl.target.lerpVectors(f.fromLook, f.toLook, e);
-      ctl.update();
-      if (f.t >= 1) {
-        f.active = false;
-        if (!userMoved.current && !focus) ctl.autoRotate = true;
-      }
+    if (chain.isFlying) {
+      applyPose(chain.step(delta));
+      if (!chain.isFlying) settling.current = true;
       return;
+    }
+    // Once a flight settles by itself, the city may idle-turn again — but
+    // never around a selected tower, and never after the visitor took over.
+    if (settling.current) {
+      settling.current = false;
+      const ctl2 = controls.current;
+      if (ctl2 && !userMoved.current && !target) ctl2.autoRotate = true;
     }
     // OrbitControls keeps itself up to date (damping + auto-rotate); all that
     // is left is keeping the pivot inside the city
@@ -219,12 +306,6 @@ function Rig({ focus, homeToken, home }: { focus: FocusTarget | null; homeToken:
       touches={{ ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_ROTATE }}
       screenSpacePanning={false}
       zoomToCursor
-      onStart={() => {
-        // grabbing the city mid-flight takes over instantly
-        userMoved.current = true;
-        flight.current.active = false;
-        if (controls.current) controls.current.autoRotate = false;
-      }}
     />
   );
 }
@@ -240,6 +321,9 @@ const beamFragment = /* glsl */ `
 `;
 
 function Beam({ x, z, y, color }: { x: number; z: number; y: number; color: string }) {
+  // owned explicitly (not by JSX children) so the unmount cleanup below can
+  // dispose exactly these two resources
+  const geometry = useMemo(() => new THREE.CylinderGeometry(1.6, 2.6, 300, 8, 1, true), []);
   const material = useMemo(
     () =>
       new THREE.ShaderMaterial({
@@ -261,16 +345,41 @@ function Beam({ x, z, y, color }: { x: number; z: number; y: number; color: stri
     [color],
   );
 
-  return (
-    <mesh position={[x, y + 150, z]} material={material} renderOrder={5}>
-      <cylinderGeometry args={[1.6, 2.6, 300, 8, 1, true]} />
-    </mesh>
-  );
+  useEffect(() => {
+    return () => {
+      disposeAll([geometry, material]);
+    };
+  }, [geometry, material]);
+
+  return <mesh position={[x, y + 150, z]} geometry={geometry} material={material} renderOrder={5} />;
 }
 
 function SelectionMarker({ building }: { building: CityBuilding | null }) {
   const ring = useRef<THREE.Mesh>(null);
-  const beamColor = building?.color && building.color !== "#000000" ? "#ffe3a8" : "#ffe3a8";
+  const w = building?.w ?? 0;
+
+  const ringGeometry = useMemo(
+    () => (w > 0 ? new THREE.RingGeometry(w * 0.95, w * 1.18, 6) : null),
+    [w],
+  );
+  const ringMaterial = useMemo(
+    () =>
+      new THREE.MeshBasicMaterial({
+        color: "#ffe3a8",
+        transparent: true,
+        opacity: 0.75,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
+    [],
+  );
+
+  // selection cleared or scene unmounted → geometry and material are released
+  useEffect(() => {
+    return () => {
+      disposeAll([ringGeometry, ringMaterial]);
+    };
+  }, [ringGeometry, ringMaterial]);
 
   useFrame((state) => {
     if (!ring.current) return;
@@ -278,26 +387,54 @@ function SelectionMarker({ building }: { building: CityBuilding | null }) {
     ring.current.scale.setScalar(s);
   });
 
-  if (!building) return null;
+  if (!building || !ringGeometry) return null;
 
   return (
     <group>
-      <mesh ref={ring} position={[building.x, 0.9, building.z]} rotation={[-Math.PI / 2, 0, 0]} renderOrder={6}>
-        <ringGeometry args={[building.w * 0.95, building.w * 1.18, 6]} />
-        <meshBasicMaterial color="#ffe3a8" transparent opacity={0.75} depthWrite={false} side={THREE.DoubleSide} />
-      </mesh>
-      <Beam x={building.x} z={building.z} y={building.h} color={beamColor} />
+      <mesh
+        ref={ring}
+        position={[building.x, 0.9, building.z]}
+        rotation={[-Math.PI / 2, 0, 0]}
+        geometry={ringGeometry}
+        material={ringMaterial}
+        renderOrder={6}
+      />
+      <Beam x={building.x} z={building.z} y={building.h} color="#ffe3a8" />
     </group>
   );
 }
 
 function HoverMarker({ building }: { building: CityBuilding | null }) {
-  if (!building) return null;
+  const w = building?.w ?? 0;
+  const d = building?.d ?? 0;
+  const h = building?.h ?? 0;
+
+  const geometry = useMemo(
+    () => (building ? new THREE.BoxGeometry(w + 1.6, h + 1, d + 1.6) : null),
+    [building, w, h, d],
+  );
+  const material = useMemo(
+    () =>
+      new THREE.MeshBasicMaterial({
+        color: "#fff6d8",
+        transparent: true,
+        opacity: 0.22,
+        wireframe: true,
+        depthWrite: false,
+      }),
+    [],
+  );
+
+  // hovering away or unmounting releases the wireframe's buffers
+  useEffect(() => {
+    return () => {
+      disposeAll([geometry, material]);
+    };
+  }, [geometry, material]);
+
+  if (!building || !geometry) return null;
   return (
-    <mesh position={[building.x, (building.h + 1) / 2, building.z]}>
-      <boxGeometry args={[building.w + 1.6, building.h + 1, building.d + 1.6]} />
-      <meshBasicMaterial color="#fff6d8" transparent opacity={0.22} wireframe depthWrite={false} />
-    </mesh>
+    <mesh position={[building.x, (building.h + 1) / 2, building.z]} geometry={geometry} material={material} />
   );
 }
 
@@ -305,10 +442,11 @@ interface CitySceneProps {
   layout: CityLayout;
   selected: CityBuilding | null;
   hovered: CityBuilding | null;
-  focus: FocusTarget | null;
-  homeToken: number;
+  command: CameraCommand | null;
   onHover: (b: CityBuilding | null) => void;
   onSelect: (b: CityBuilding | null) => void;
+  /** the visitor grabbed the camera while a flight was running */
+  onTakeover: () => void;
 }
 
 // Sky, stars and moon ride with the camera.
@@ -338,12 +476,15 @@ export default function CityScene({
   layout,
   selected,
   hovered,
-  focus,
-  homeToken,
+  command,
   onHover,
   onSelect,
+  onTakeover,
 }: CitySceneProps) {
   const home = useMemo(() => homeFor(layout), [layout]);
+  const byId = useMemo(() => new Map(layout.buildings.map((b) => [b.blog.id, b])), [layout]);
+  const commandTarget =
+    command?.kind === "focus" && command.id ? (byId.get(command.id) ?? null) : null;
   // haze is measured against the city, not the camera: moving closer must not
   // swallow the far side of town
   const fog = useMemo(
@@ -368,6 +509,7 @@ export default function CityScene({
         const p = missPress.current;
         missPress.current = null;
         if (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 8) return;
+        onHover(null);
         onSelect(null);
       }}
     >
@@ -385,7 +527,21 @@ export default function CityScene({
       <Buildings layout={layout} onHover={onHover} onSelect={onSelect} fog={fog} />
       <SelectionMarker building={selected} />
       <HoverMarker building={hovered} />
-      <Rig focus={focus} homeToken={homeToken} home={home} />
+      <CursorSync hovering={Boolean(hovered)} />
+      <Rig command={command} target={commandTarget} home={home} buildings={layout.buildings} onTakeover={onTakeover} />
     </Canvas>
   );
+}
+
+// The pointer cursor is a pure function of the hover state: when hover clears
+// (pointer out, pointer down on the sky, Esc, unmount) the class goes away.
+// It must live inside <Canvas> to reach the renderer's DOM element.
+function CursorSync({ hovering }: { hovering: boolean }) {
+  const { gl } = useThree();
+  useEffect(() => {
+    const el = gl.domElement;
+    setPointerCursor(el, hovering);
+    return () => setPointerCursor(el, false);
+  }, [gl, hovering]);
+  return null;
 }

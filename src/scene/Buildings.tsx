@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { useLayoutEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { useFrame, type ThreeEvent } from "@react-three/fiber";
 import type { CityBuilding, CityLayout } from "../lib/types";
@@ -199,18 +199,9 @@ export default function Buildings({ layout, onHover, onSelect, fog }: BuildingsP
     onHover(layout.buildings[e.instanceId] ?? null);
   };
 
-  const handleOver = () => {
-    document.body.style.cursor = "pointer";
-  };
-
   const handleOut = () => {
-    document.body.style.cursor = "";
     onHover(null);
   };
-
-  useEffect(() => () => {
-    document.body.style.cursor = "";
-  }, []);
 
   const handleDown = (e: ThreeEvent<PointerEvent>) => {
     // only the tower under the cursor owns this press
@@ -241,7 +232,6 @@ export default function Buildings({ layout, onHover, onSelect, fog }: BuildingsP
       args={[geometry, material, count]}
       frustumCulled={false}
       onPointerMove={handleMove}
-      onPointerOver={handleOver}
       onPointerOut={handleOut}
       onPointerDown={handleDown}
       onClick={handleClick}
