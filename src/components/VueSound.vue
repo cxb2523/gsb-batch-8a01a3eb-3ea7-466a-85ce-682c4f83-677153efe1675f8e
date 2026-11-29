@@ -1,5 +1,14 @@
 <template>
-  <div class="vue-sound">
+  <div
+    class="vue-sound"
+    tabindex="0"
+    @mouseenter="onMouseEnter"
+    @mouseleave="onMouseLeave"
+    @focus="onFocus"
+    @blur="onBlur"
+    @focusin="onFocusIn"
+    @focusout="onFocusOut"
+  >
     <div v-if="image" class="player-image">
       <img :src="image" :alt="title" />
     </div>
@@ -119,7 +128,6 @@
       <audio
         ref="audioFile"
         :loop="innerLoop"
-        :src="file"
         preload="auto"
         style="display: none"
       />
@@ -135,6 +143,25 @@ import Ahead15Icon from '../components/svg/Ahead15Icon.vue'
 import VolumeIcon from '../components/svg/VolumeIcon.vue'
 import VolumeMutedIcon from '../components/svg/VolumeMutedIcon.vue'
 import DownloadIcon from '../components/svg/DownloadIcon.vue'
+
+// Only the most recently focused/hovered player reacts to global shortcuts,
+// so several players on one page never respond to the same key press.
+const activeInstances = []
+
+function registerActive ( vm ) {
+  const index = activeInstances.indexOf( vm )
+  if ( index !== -1 ) activeInstances.splice( index, 1 )
+  activeInstances.push( vm )
+}
+
+function unregisterActive ( vm ) {
+  const index = activeInstances.indexOf( vm )
+  if ( index !== -1 ) activeInstances.splice( index, 1 )
+}
+
+function isActive ( vm ) {
+  return activeInstances[ activeInstances.length - 1 ] === vm
+}
 
 export default {
   name: 'VueSound',
@@ -203,7 +230,6 @@ export default {
       currentSeconds: 0,
       durationSeconds: 0,
       buffered: 0,
-      innerLoop: false,
       loaded: false,
       playing: false,
       previousVolume: 35,
@@ -224,67 +250,106 @@ export default {
     hasTitleLink () {
       return this.$props.titleLink
     },
+    innerLoop () {
+      return this.loop
+    },
     muted () {
       return this.volume / 100 === 0
     },
     percentBuffered () {
-      return ( this.buffered / this.durationSeconds ) * 100
+      return this.toPercent( this.buffered )
     },
     percentComplete () {
-      return ( this.currentSeconds / this.durationSeconds ) * 100
+      return this.toPercent( this.currentSeconds )
     }
   },
   watch: {
+    file () {
+      // Stop the previous session and reset every piece of playback state
+      // before the new source is handed to the audio element.
+      this.resetSession()
+      this.loadSource()
+    },
     playing ( value ) {
-      if ( value ) {
-        return this.audio.play()
-      }
-      this.audio.pause()
+      this.applyPlayState( value )
     },
     volume () {
-      this.audio.volume = this.volume / 100
+      if ( this.audio ) this.audio.volume = this.volume / 100
     }
   },
   created () {
-    this.innerLoop = this.loop
-    // keyboard accessibility
-    window.addEventListener( 'keydown', event => {
-      switch ( event.code ) {
-        case 'Space':
-          this.togglePlay()
-          break
-        case 'Enter':
-          this.togglePlay()
-          break
-        case 'ArrowUp':
-          if ( this.volume < 100 ) this.volume++
-          break
-        case 'ArrowDown':
-          if ( this.volume > 0 ) this.volume--
-          break
-        case 'ArrowLeft':
-          this.goBack15()
-          break
-        case 'ArrowRight':
-          this.goAhead15()
-          break
-      }
-    } )
+    this.awaitingSource = false
+    this.hasFocus = false
+    this.isHovered = false
+    this.playAttempt = 0
+    this.keydownHandler = event => this.onWindowKeydown( event )
+    this.mediaHandlers = {
+      canplay: () => this.load(),
+      durationchange: () => this.updateDuration(),
+      ended: () => { this.playing = false },
+      error: () => this.handleError(),
+      loadeddata: () => this.load(),
+      loadedmetadata: () => this.updateDuration(),
+      pause: () => { this.playing = false },
+      play: () => { this.playing = true },
+      progress: () => this.updateBuffered(),
+      timeupdate: () => this.update()
+    }
   },
   mounted () {
     this.audio = this.$refs.audioFile
-    this.audio.addEventListener( 'timeupdate', this.update )
-    this.audio.addEventListener( 'loadeddata', this.load )
-    this.audio.addEventListener( 'buffered', this.update )
-    this.audio.addEventListener( 'pause', () => {
-      this.playing = false
-    } )
-    this.audio.addEventListener( 'play', () => {
-      this.playing = true
-    } )
+    if ( this.audio ) {
+      this.audio.volume = this.volume / 100
+      Object.keys( this.mediaHandlers ).forEach( event => {
+        this.audio.addEventListener( event, this.mediaHandlers[ event ] )
+      } )
+    }
+    this.loadSource()
+    window.addEventListener( 'keydown', this.keydownHandler )
+  },
+  beforeUnmount () {
+    window.removeEventListener( 'keydown', this.keydownHandler )
+    unregisterActive( this )
+    this.stopPlayback()
+    if ( this.audio ) {
+      Object.keys( this.mediaHandlers ).forEach( event => {
+        this.audio.removeEventListener( event, this.mediaHandlers[ event ] )
+      } )
+    }
   },
   methods: {
+    applyPlayState ( value ) {
+      if ( !this.audio ) return
+      if ( value ) {
+        if ( !this.audio.src ) {
+          // Nothing to play yet; keep the UI in sync with the real state.
+          this.playing = false
+          return
+        }
+        const attempt = ++this.playAttempt
+        const result = this.audio.play()
+        if ( result && typeof result.catch === 'function' ) {
+          result.catch( () => {
+            // Ignore rejections from a superseded session: a source swap or a
+            // newer play attempt has already replaced this one.
+            if ( attempt !== this.playAttempt ) return
+            if ( this.playing ) this.playing = false
+          } )
+        }
+        return
+      }
+      this.playAttempt++
+      this.audio.pause()
+    },
+    clampTime ( seconds ) {
+      const duration = this.durationSeconds
+      if ( Number.isFinite( duration ) && duration > 0 ) {
+        return Math.min( Math.max( seconds, 0 ), duration )
+      }
+      return Math.max( seconds, 0 )
+    },
     convertTimeHHMMSS ( val ) {
+      if ( !Number.isFinite( val ) || val < 0 ) return '00:00'
       const hhmmss = new Date( val * 1000 ).toISOString().substr( 11, 8 )
       return hhmmss.indexOf( '00:' ) === 0 ? hhmmss.substr( 3 ) : hhmmss
     },
@@ -293,19 +358,70 @@ export default {
       window.open( this.file, 'download' )
     },
     goAhead15 () {
-      this.audio.currentTime = this.audio.currentTime + 15
+      if ( !this.audio ) return
+      this.audio.currentTime = this.clampTime( this.audio.currentTime + 15 )
     },
     goBack15 () {
-      this.audio.currentTime = this.audio.currentTime - 15
+      if ( !this.audio ) return
+      this.audio.currentTime = this.clampTime( this.audio.currentTime - 15 )
+    },
+    handleError () {
+      // An error for a source we already detached belongs to the previous
+      // session; only the currently assigned source can be blamed.
+      if ( this.audio && !this.audio.getAttribute( 'src' ) ) return
+      // A failed source must not leave stale duration/progress behind and the
+      // player stays interactive (no exception is thrown from the handler).
+      this.playAttempt++
+      this.awaitingSource = false
+      this.loaded = false
+      this.playing = false
+      this.currentSeconds = 0
+      this.durationSeconds = 0
+      this.buffered = 0
+    },
+    isInteractiveTarget ( event ) {
+      const target = event.target
+      // Key events dispatched at window/document have no Element target.
+      if ( !target || typeof target.nodeType !== 'number' ) return false
+      if ( target === this.$el ) return false
+      if ( typeof target.closest !== 'function' ) return false
+      // Elements that own their own keyboard behaviour (links, form fields and
+      // the mute/download actions bound to space/enter) keep it; the player's
+      // play/pause and skip actions still respond for the rest of the widget.
+      // This also covers controls outside the player: a hovered player must
+      // not hijack a key press meant for them.
+      return Boolean(
+        target.closest(
+          'a[href], button, input, select, textarea, [contenteditable="true"], .player-volume-icon, .player-download-icon'
+        )
+      )
     },
     load () {
-      if ( this.audio.readyState >= 2 ) {
-        this.loaded = true
-        this.durationSeconds = parseInt( this.audio.duration )
-        this.playing = this.autoPlay
-        return this.playing
+      if ( !this.audio ) return
+      // Wait until the media actually has data; playing during HAVE_METADATA
+      // is rejected by browsers with a NotSupportedError.
+      if ( this.audio.readyState < 2 ) {
+        this.updateDuration()
+        return
       }
-      throw new Error( 'Failed to load sound file.' )
+      const newSource = this.awaitingSource
+      this.awaitingSource = false
+      this.loaded = true
+      this.updateDuration()
+      this.currentSeconds = Number.isFinite( this.audio.currentTime )
+        ? this.audio.currentTime
+        : 0
+      this.updateBuffered()
+      // Decide play/pause once per source load (so a file change honours
+      // autoPlay) and never override a choice the user made afterwards.
+      if ( newSource ) this.playing = this.autoPlay
+    },
+    loadSource () {
+      if ( !this.audio || !this.file ) return
+      this.awaitingSource = true
+      // Assigning src starts the media load algorithm; no explicit load() is
+      // needed (and calling it would fail in DOM implementations like jsdom).
+      this.audio.src = this.file
     },
     mute () {
       if ( this.muted ) {
@@ -315,22 +431,148 @@ export default {
       this.previousVolume = this.volume
       this.volume = 0
     },
+    onBlur () {
+      this.hasFocus = false
+      if ( !this.$el.contains( document.activeElement ) && !this.isHovered ) {
+        unregisterActive( this )
+      }
+    },
+    onFocus () {
+      this.hasFocus = true
+      registerActive( this )
+    },
+    onFocusIn () {
+      this.hasFocus = true
+      registerActive( this )
+    },
+    onFocusOut () {
+      if ( !this.$el.contains( document.activeElement ) ) this.hasFocus = false
+      if ( !this.hasFocus && !this.isHovered ) unregisterActive( this )
+    },
+    onMouseEnter () {
+      this.isHovered = true
+      registerActive( this )
+    },
+    onMouseLeave () {
+      this.isHovered = false
+      if ( !this.hasFocus && !this.$el.contains( document.activeElement ) ) {
+        unregisterActive( this )
+      }
+    },
+    onWindowKeydown ( event ) {
+      if ( !isActive( this ) ) return
+      if ( event.altKey || event.ctrlKey || event.metaKey ) return
+      if ( this.isInteractiveTarget( event ) ) return
+
+      switch ( event.code ) {
+        case 'Space':
+        case 'Enter':
+          event.preventDefault()
+          this.togglePlay()
+          break
+        case 'ArrowUp':
+          event.preventDefault()
+          if ( this.volume < 100 ) this.volume++
+          break
+        case 'ArrowDown':
+          event.preventDefault()
+          if ( this.volume > 0 ) this.volume--
+          break
+        case 'ArrowLeft':
+          event.preventDefault()
+          this.goBack15()
+          break
+        case 'ArrowRight':
+          event.preventDefault()
+          this.goAhead15()
+          break
+      }
+    },
+    resetSession () {
+      this.playAttempt++
+      this.awaitingSource = false
+      this.stopPlayback()
+      if ( this.audio ) {
+        // Dropping the source aborts any in-flight load; the next assignment
+        // starts a fresh session.
+        this.audio.removeAttribute( 'src' )
+      }
+      this.loaded = false
+      this.playing = false
+      this.currentSeconds = 0
+      this.durationSeconds = 0
+      this.buffered = 0
+    },
     seek ( e ) {
-      if ( !this.loaded ) return
-      const el = e.target.getBoundingClientRect()
-      const seekPos = ( e.clientX - el.left ) / el.width
-      this.audio.currentTime = ( this.audio.duration * seekPos )
+      const el = e.currentTarget || e.target
+      if ( !this.loaded || !this.audio || !el || typeof el.getBoundingClientRect !== 'function' ) {
+        return
+      }
+      if ( !Number.isFinite( this.durationSeconds ) || this.durationSeconds <= 0 ) return
+      const rect = el.getBoundingClientRect()
+      if ( !rect.width ) return
+      const seekPos = ( e.clientX - rect.left ) / rect.width
+      this.audio.currentTime = this.clampTime( this.durationSeconds * seekPos )
     },
     stop () {
       this.playing = false
-      this.audio.currentTime = 0
+      if ( this.audio ) {
+        this.audio.currentTime = 0
+        this.audio.pause()
+      }
+      this.currentSeconds = 0
+    },
+    stopPlayback () {
+      if ( !this.audio ) return
+      try {
+        this.audio.pause()
+      } catch ( error ) {
+        // The element may already be detached; nothing to stop.
+      }
+    },
+    toPercent ( seconds ) {
+      const duration = this.durationSeconds
+      if ( !Number.isFinite( duration ) || duration <= 0 ) return 0
+      if ( !Number.isFinite( seconds ) ) return 0
+      const percent = ( seconds / duration ) * 100
+      return Number.isFinite( percent )
+        ? Math.min( Math.max( percent, 0 ), 100 )
+        : 0
     },
     togglePlay () {
+      if ( !this.audio ) return
       this.playing = !this.playing
     },
     update () {
-      this.currentSeconds = this.audio.currentTime
-      this.buffered = this.audio.buffered.end( 0 )
+      if ( !this.audio ) return
+      this.currentSeconds = Number.isFinite( this.audio.currentTime )
+        ? this.audio.currentTime
+        : 0
+      this.updateBuffered()
+    },
+    updateBuffered () {
+      if ( !this.audio ) return
+      const ranges = this.audio.buffered
+      let lastEnd = 0
+      for ( let index = 0; ranges && index < ranges.length; index++ ) {
+        try {
+          // `end(index)` is only valid for an existing range, and some
+          // implementations throw for a stale index.
+          lastEnd = Math.max( lastEnd, ranges.end( index ) )
+        } catch ( error ) {
+          // Ignore a range that cannot be read.
+        }
+      }
+      // With no buffered ranges yet (or an unseekable stream) this stays 0 so
+      // the progress calculation yields 0% instead of NaN.
+      this.buffered = Number.isFinite( lastEnd ) && lastEnd > 0 ? lastEnd : 0
+    },
+    updateDuration () {
+      if ( !this.audio ) return
+      const duration = this.audio.duration
+      this.durationSeconds = Number.isFinite( duration ) && duration > 0
+        ? duration
+        : 0
     }
   }
 }
@@ -353,6 +595,15 @@ $breakpoint: 768px;
   --player-buffered-color: #41b883;
   --player-seeker-color: #ffffff;
   --player-input-range-color: var(--player-text-color);
+}
+
+.vue-sound {
+  position: relative;
+
+  &:focus {
+    outline: 2px solid var(--player-progress-color);
+    outline-offset: 2px;
+  }
 }
 
 .player-image {
