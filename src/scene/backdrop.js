@@ -24,53 +24,75 @@ export function createBackdrop({ scene, shared, resolution, pixelRatio, renderer
   function make(entry) {
     // The renderer is handed on for a backdrop that draws a scene of its own into its picture.
     const context = { ...shared, resolution, pixelRatio, renderer, uv: uv() };
-    const made = entry.build ? entry.build(context) : {};
-    const colour = made.colour ?? entry.colour?.(context);
-    let ground = shared.background;
-    // The texture the picture is drawn into, if there is a picture.
+    // Everything this build allocates, so a failure part-way can give it all back. None of
+    // it has touched the scene yet: the backdrop in `on` keeps drawing while this is made.
+    let made = null;
     let picture = null;
-    if (colour) {
-      // The picture's own coordinates run from the bottom left corner, as a texture's do;
-      // the screen's run from the top left.
-      picture = rtt(colour, null, null, { depthBuffer: false });
-      ground = picture.sample(vec2(screenUV.x, screenUV.y.oneMinus())).rgb;
+    let material = null;
+    let group = null;
+    try {
+      made = entry.build ? entry.build(context) : {};
+      const colour = made.colour ?? entry.colour?.(context);
+      // The ground starts as the flat colour; a picture replaces it below.
+      let ground = shared.background;
+      // The texture the picture is drawn into, if there is a picture.
+      if (colour) {
+        // The picture's own coordinates run from the bottom left corner, as a texture's do;
+        // the screen's run from the top left.
+        picture = rtt(colour, null, null, { depthBuffer: false });
+        ground = picture.sample(vec2(screenUV.x, screenUV.y.oneMinus())).rgb;
+      }
+      if (entry.props) Object.assign(made, entry.props({ ...context, ground }));
+      material = new NodeMaterial();
+      material.side = DoubleSide;
+      material.depthTest = false;
+      material.depthWrite = false;
+      material.fog = false;
+      material.lights = false;
+      material.vertexNode = vec4(positionGeometry.xy, 0.5, 1);
+      material.colorNode = ground;
+      const behind = new Mesh(sheet, material);
+      behind.frustumCulled = false;
+      // Drawn before anything else in the scene.
+      behind.renderOrder = -1;
+      group = new Group();
+      group.add(behind);
+      if (made.object) group.add(made.object);
+      // `groundAt(uv)` is the ground at any screen point, 0 to 1 from the top left, for a
+      // filter that wants to tell the ridge from what is behind it.
+      const groundAt = (at) => (picture ? picture.sample(vec2(at.x, at.y.oneMinus())).rgb : shared.background);
+      return {
+        group, ground, groundAt, veil: made.veil ?? entry.veil ?? null, solid: !!(made.solid ?? entry.solid), pictured: !!picture,
+        frame: (tick) => made.frame?.(tick),
+        dispose() {
+          made.dispose?.();
+          // The texture, and the material that drew into it.
+          picture?.dispose();
+          material.dispose();
+        },
+      };
+    } catch (error) {
+      // The build failed before the backdrop was put up: give back everything it made,
+      // leaving the one in `on` in the scene and untouched. A disposal that itself throws
+      // must not keep the rest from being released; the build's error is the one to throw.
+      for (const release of [() => made?.dispose?.(), () => picture?.dispose(), () => material?.dispose()]) {
+        try {
+          release();
+        } catch (disposalError) {
+          error.cause ??= disposalError;
+        }
+      }
+      throw error;
     }
-    if (entry.props) Object.assign(made, entry.props({ ...context, ground }));
-    const material = new NodeMaterial();
-    material.side = DoubleSide;
-    material.depthTest = false;
-    material.depthWrite = false;
-    material.fog = false;
-    material.lights = false;
-    material.vertexNode = vec4(positionGeometry.xy, 0.5, 1);
-    material.colorNode = ground;
-    const behind = new Mesh(sheet, material);
-    behind.frustumCulled = false;
-    // Drawn before anything else in the scene.
-    behind.renderOrder = -1;
-    const group = new Group();
-    group.add(behind);
-    if (made.object) group.add(made.object);
-    // `groundAt(uv)` is the ground at any screen point, 0 to 1 from the top left, for a
-    // filter that wants to tell the ridge from what is behind it.
-    const groundAt = (at) => (picture ? picture.sample(vec2(at.x, at.y.oneMinus())).rgb : shared.background);
-    return {
-      group, ground, groundAt, veil: made.veil ?? entry.veil ?? null, solid: !!(made.solid ?? entry.solid), pictured: !!picture,
-      frame: (tick) => made.frame?.(tick),
-      dispose() {
-        made.dispose?.();
-        // The texture, and the material that drew into it.
-        picture?.dispose();
-        material.dispose();
-      },
-    };
   }
 
   // Puts up a backdrop that make() made, in place of the one that was up, and gives it back.
+  // The new group joins the scene before the old one leaves, so a failure here never leaves
+  // the scene with nothing: the old backdrop is only removed once the swap is done.
   function put(made) {
     const old = on;
-    on = made;
     scene.add(made.group);
+    on = made;
     if (old) {
       scene.remove(old.group);
       old.dispose();

@@ -295,7 +295,8 @@ export async function createStage(canvas, { forceWebGL = false, onLost } = {}) {
   const waiting = new Set();
 
   // With no chain left to read it, the pass's own picture of the scene, as large as the
-  // screen and antialiased, is given back.
+  // screen and antialiased, is given back. A chain still in use or merely made and waiting
+  // to be put on both read the pass, so either one keeps it.
   function tidyPass() {
     if (!scenePass || chain || waiting.size > 0) return;
     scenePass.dispose();
@@ -308,14 +309,19 @@ export async function createStage(canvas, { forceWebGL = false, onLost } = {}) {
   function makeFilters(entries, context) {
     const filters = entries.filter((entry) => entry.build);
     if (filters.length === 0) return null;
-    scenePass ??= pass(scene, camera);
-    let colour = scenePass.getTextureNode('output');
-    let output = colour;
     // What the filters made beside their output, each `{ frame?, dispose? }`, and the
-    // textures made to hand one filter's result to the next.
+    // textures made to hand one filter's result to the next. Everything the build allocates
+    // is tracked here, so a failure part-way can give it all back and leave no half chain.
     const built = [];
     const handed = [];
+    // The pass is shared with the chain in use, so it is created up front but only inside
+    // the guarded build: one that fails before the first filter is built has nothing else
+    // to clean up, and tidyPass() below gives the pass back if nothing is left reading it.
+    let pipeline = null;
     try {
+      scenePass ??= pass(scene, camera);
+      let colour = scenePass.getTextureNode('output');
+      let output = colour;
       filters.forEach((entry, i) => {
         // Each filter after the first reads the one before from a texture of its own, so a
         // filter that bends the picture is not lost under the next.
@@ -337,14 +343,29 @@ export async function createStage(canvas, { forceWebGL = false, onLost } = {}) {
         output = made.isNode ? made : made.output;
         if (!made.isNode) built.push(made);
       });
+      // The pipeline is part of the chain too: if constructing it throws, the filters and
+      // textures made for it are disposed in the catch rather than left parentless.
+      pipeline = new RenderPipeline(renderer, output);
     } catch (error) {
-      for (const made of [...built, ...handed]) made.dispose?.();
-      tidyPass();
+      // Give back every part already made. A disposal that itself throws must not stop the
+      // rest of the cleanup or replace the build's error, which is the one to throw.
+      for (const part of [...built, ...handed]) {
+        try {
+          part.dispose?.();
+        } catch (disposalError) {
+          error.cause ??= disposalError;
+        }
+      }
+      try {
+        tidyPass();
+      } catch (disposalError) {
+        error.cause ??= disposalError;
+      }
       throw error;
     }
     const made = {
       built,
-      pipeline: new RenderPipeline(renderer, output),
+      pipeline,
       dispose() {
         for (const part of [...built, ...handed]) part.dispose?.();
         made.pipeline.dispose();
@@ -354,23 +375,30 @@ export async function createStage(canvas, { forceWebGL = false, onLost } = {}) {
     return made;
   }
 
-  // Puts on a chain that makeFilters() made, or none, in place of the one in use.
+  // Puts on a chain that makeFilters() made, or none, in place of the one in use. The old
+  // chain is only let go once the new one is recorded as the chain in use.
   function putFilters(made) {
     const old = chain;
     chain = made;
     if (made) waiting.delete(made);
     // A chain made ahead has been drawn over the look before it, which it is not to remember.
     forgetAll();
-    old?.dispose();
-    tidyPass();
+    try {
+      old?.dispose();
+    } finally {
+      tidyPass();
+    }
   }
 
-  // Lets go of a chain that was made and never put on.
+  // Lets go of a chain that was made and never put on. A chain in use is not this one's to
+  // take, so only a chain still waiting is released.
   function dropFilters(made) {
-    if (!made) return;
-    waiting.delete(made);
-    made.dispose();
-    tidyPass();
+    if (!made || !waiting.delete(made)) return;
+    try {
+      made.dispose();
+    } finally {
+      tidyPass();
+    }
   }
 
   // The new chain is made before the old one is let go, so a filter that fails to build
