@@ -241,7 +241,7 @@ async function init() {
       finishLoading();
     }
   }
-  soundEngine.playAmbient();
+  soundEngine.setScene('lobby');
 
   // Voice engine — unique TTS voice per AI model (Web Speech API, free)
   const voiceEngine = VoiceEngine.isSupported() ? new VoiceEngine() : null;

@@ -1,11 +1,24 @@
+// Which scenes keep the looping village bed running. The lobby and the village
+// both carry the ambient bed (one shared loop); the settlement screen is silent
+// until the player returns to the lobby.
+// Unknown scenes default to "ambient on" so callers that never set a scene keep
+// the old behaviour.
+const AMBIENT_SCENES = { lobby: true, village: true, gameover: false };
+
 export class SoundEngine {
   constructor() {
     this.ctx        = null;   // created lazily on first user gesture
     this.muted      = false;
+    this.scene      = null;   // unknown until setScene() — treated as ambient-on
     this.ambientNode = null;
+    this._ambientWanted = false; // intent, survives muting / missing ctx
+    this._gestureFired  = false;
     this._lastUiSound   = '';
     this._lastUiSoundAt = 0;
     this._pendingSounds = []; // queued while ctx doesn't exist yet
+    this._timers        = new Set(); // delayed one-shot components
+    this._epoch         = 0;         // bumped on mute / scene change
+    this._master        = null;      // single output gate (mute lives here)
 
     // ── Lazy AudioContext creation ──────────────────────────────────────────
     // Chrome's autoplay policy: AudioContext created INSIDE a user-gesture
@@ -24,6 +37,7 @@ export class SoundEngine {
     window.removeEventListener('touchstart',  this._gestureHandler, true);
     window.removeEventListener('keydown',     this._gestureHandler, true);
     this._gestureHandler = null;
+    this._gestureFired = true;
 
     if (this.ctx) return; // already created
 
@@ -41,14 +55,15 @@ export class SoundEngine {
       this.ctx.resume().catch(() => {});
     }
 
+    this._ensureMaster();
+    this._applyMuteGain();
+
     // Play any sounds that were requested before the gesture
     this._drainPending();
 
-    // Restart ambient if it was requested before ctx existed
-    if (this._ambientWanted) {
-      this._ambientWanted = false;
-      this.playAmbient();
-    }
+    // Ambient was requested before ctx existed — start it exactly once, and
+    // only if it is still wanted, unmuted, and the scene calls for it.
+    this._syncAmbient();
   }
 
   // unlock() kept for backwards-compat — ctx is already running after gesture
@@ -64,7 +79,75 @@ export class SoundEngine {
 
   _resume() { return this.unlock(); }
 
-  setMuted(v) { this.muted = v; }
+  // Master output gate. Every one-shot and the ambient bed route through this
+  // node, so muting is a single gain flip rather than a scattered flag check.
+  _ensureMaster() {
+    if (this._master || !this.ctx) return;
+    this._master = this.ctx.createGain();
+    this._master.gain.value = this.muted ? 0 : 1;
+    this._master.connect(this.ctx.destination);
+  }
+
+  _out(node) {
+    this._ensureMaster();
+    if (this._master) node.connect(this._master);
+    else node.connect(this.ctx.destination); // context vanished — fail safe
+  }
+
+  _applyMuteGain() {
+    if (!this._master || !this.ctx) return;
+    const g = this._master.gain;
+    const now = this.ctx.currentTime;
+    try {
+      g.cancelScheduledValues(now);
+      g.setTargetAtTime(this.muted ? 0 : 1, now, 0.01);
+    } catch {
+      g.value = this.muted ? 0 : 1;
+    }
+  }
+
+  setMuted(v) {
+    const next = !!v;
+    if (this.muted === next) return;
+    this.muted = next;
+
+    if (next) {
+      // Mute: silence anything already playing and discard the pending queue.
+      // The ambient bed is torn down immediately as well; unmuting restores it
+      // from scene state only, so a pre-gesture request cannot fire twice.
+      this._pendingSounds.length = 0;
+      this._stopAmbientNow();
+      this._applyMuteGain();
+      this._cancelDelayed();
+    } else {
+      this._applyMuteGain();
+      // Unmute: restore the bed if the current scene still needs it.
+      // The scene's policy is authoritative here — a mute/unmute cycle must
+      // always come back consistent with the active scene.
+      this._ambientWanted = AMBIENT_SCENES[this.scene] !== false;
+      this._syncAmbient();
+      this._drainPending();
+    }
+  }
+
+  // ── Scene lifecycle ───────────────────────────────────────────────────────
+  // The game tells us which scene is active instead of sprinkling
+  // playAmbient/stopAmbient calls through the callers. Ambient follows the
+  // scene; delayed one-shots from the previous scene are cancelled.
+  setScene(scene, { ambient } = {}) {
+    if (!scene) return;
+    // Every setScene() call is a lifecycle notification: drop any delayed
+    // cue (bird chirp, owl hoot, bell tail) still waiting from the outgoing
+    // scene, and invalidate pre-scene queued one-shots.
+    this._cancelDelayed();
+    this.scene = scene;
+    // Explicit override wins; otherwise the scene's ambient policy applies.
+    // Re-applying on every call keeps us correct after mute/unmute and after
+    // a pre-gesture request was held back.
+    this._ambientWanted = (typeof ambient === 'boolean') ? ambient : (AMBIENT_SCENES[scene] !== false);
+    this._syncAmbient();
+  }
+
 
   play(soundName) {
     if (this.muted) return;
@@ -80,18 +163,23 @@ export class SoundEngine {
 
   // Queue a sound, replacing any older queued instance of the same name
   // so we never stack duplicate sounds when the queue drains.
+  // Entries carry the epoch they were queued in; mute/scene changes bump the
+  // epoch so stale, pre-mute/pre-scene requests never fire late.
   _queueSound(soundName, fn) {
     this._pendingSounds = this._pendingSounds.filter(p => p.name !== soundName);
-    this._pendingSounds.push({ name: soundName, fn });
+    this._pendingSounds.push({ name: soundName, fn, epoch: this._epoch });
   }
 
   // Drain the pending queue immediately — called after context goes running.
   _drainPending() {
     if (this._pendingSounds.length === 0) return;
-    const toPlay = this._pendingSounds.splice(0);
+    const toPlay = this._pendingSounds.splice(0)
+      .filter(p => p.epoch === this._epoch);
+    if (toPlay.length === 0) return;
     // Give AudioContext one microtask to fully settle, then play
     Promise.resolve().then(() => {
       if (this.muted || this.ctx?.state !== 'running') return;
+      if (!toPlay.every(p => p.epoch === this._epoch)) return; // invalidated while waiting
       toPlay.forEach(({ fn }) => {
         try { fn.call(this); } catch (e) {}
       });
@@ -122,20 +210,20 @@ export class SoundEngine {
   _dayBreak() {
     const freqs = [261.63, 329.63, 392.00, 523.25];
     freqs.forEach((f, i) => {
-      setTimeout(() => this._tone(f, 0.3, 'sine', 0, 1.5), i * 200);
+      this._later(() => this._tone(f, 0.3, 'sine', 0, 1.5), i * 200);
     });
-    // Bird chirp
-    setTimeout(() => this._chirp(), 800);
+    // Bird chirp — must never sound after mute / scene switch
+    this._later(() => this._chirp(), 800);
   }
 
   // ── Night fall: descending minor ──────────────────────────────────────────
   _nightFall() {
     const freqs = [392, 349.23, 311.13, 261.63];
     freqs.forEach((f, i) => {
-      setTimeout(() => this._tone(f, 0.2, 'sine', 0, 1.2), i * 250);
+      this._later(() => this._tone(f, 0.2, 'sine', 0, 1.2), i * 250);
     });
-    // Owl hoot
-    setTimeout(() => this._owlHoot(), 500);
+    // Owl hoot — must never sound after mute / scene switch
+    this._later(() => this._owlHoot(), 500);
   }
 
   // ── Speaking pop ──────────────────────────────────────────────────────────
@@ -161,7 +249,7 @@ export class SoundEngine {
     osc.frequency.exponentialRampToValueAtTime(60, this.ctx.currentTime + 0.15);
     gain.gain.setValueAtTime(0.4, this.ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + 0.25);
-    osc.connect(gain); gain.connect(this.ctx.destination);
+    osc.connect(gain); this._out(gain);
     osc.start(); osc.stop(this.ctx.currentTime + 0.3);
   }
 
@@ -169,14 +257,14 @@ export class SoundEngine {
   _elimination() {
     const freqs = [392, 370, 349, 311];
     freqs.forEach((f, i) => {
-      setTimeout(() => this._tone(f, 0.25, 'sawtooth', 0, 0.4), i * 120);
+      this._later(() => this._tone(f, 0.25, 'sawtooth', 0, 0.4), i * 120);
     });
   }
 
   // ── Death bell ────────────────────────────────────────────────────────────
   _death() {
     this._tone(196, 0.5, 'sine', 0.01, 3.0);
-    setTimeout(() => this._tone(174, 0.3, 'sine', 0.01, 2.5), 600);
+    this._later(() => this._tone(174, 0.3, 'sine', 0.01, 2.5), 600);
     // Descending glissando
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
@@ -185,7 +273,7 @@ export class SoundEngine {
     osc.frequency.exponentialRampToValueAtTime(55, this.ctx.currentTime + 2.5);
     gain.gain.setValueAtTime(0.2, this.ctx.currentTime + 1);
     gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + 2.5);
-    osc.connect(gain); gain.connect(this.ctx.destination);
+    osc.connect(gain); this._out(gain);
     osc.start(this.ctx.currentTime + 1);
     osc.stop(this.ctx.currentTime + 2.8);
   }
@@ -199,23 +287,23 @@ export class SoundEngine {
   // ── Sheriff result ────────────────────────────────────────────────────────
   _sheriffResult() {
     this._tone(523.25, 0.3, 'sine', 0, 0.3);
-    setTimeout(() => this._tone(659.25, 0.3, 'sine', 0, 0.3), 150);
-    setTimeout(() => this._tone(783.99, 0.4, 'sine', 0, 0.5), 300);
+    this._later(() => this._tone(659.25, 0.3, 'sine', 0, 0.3), 150);
+    this._later(() => this._tone(783.99, 0.4, 'sine', 0, 0.5), 300);
   }
 
   // ── Night kill ────────────────────────────────────────────────────────────
   _nightKill() {
     this._tone(80, 0.5, 'sine', 0.01, 0.8);
-    setTimeout(() => this._tone(60, 0.4, 'sine', 0.01, 0.6), 200);
+    this._later(() => this._tone(60, 0.4, 'sine', 0.01, 0.6), 200);
   }
 
   // ── Game over town ────────────────────────────────────────────────────────
   _gameOverTown() {
     const fanfare = [523.25, 659.25, 783.99, 1046.50];
     fanfare.forEach((f, i) => {
-      setTimeout(() => this._tone(f, 0.4, 'sine', 0.02, 0.6), i * 150);
+      this._later(() => this._tone(f, 0.4, 'sine', 0.02, 0.6), i * 150);
     });
-    setTimeout(() => {
+    this._later(() => {
       const chord = [523.25, 659.25, 783.99];
       chord.forEach(f => this._tone(f, 0.5, 'sine', 0.02, 1.5));
     }, 700);
@@ -225,7 +313,7 @@ export class SoundEngine {
   _gameOverMafia() {
     const dark = [196, 233.08, 220];
     dark.forEach((f, i) => {
-      setTimeout(() => this._tone(f, 0.4, 'sawtooth', 0.01, 0.8), i * 200);
+      this._later(() => this._tone(f, 0.4, 'sawtooth', 0.01, 0.8), i * 200);
     });
   }
 
@@ -237,15 +325,15 @@ export class SoundEngine {
   // ── Button click ─────────────────────────────────────────────────────────
   _buttonClick() {
     this._tone(660, 0.12, 'triangle', 0.001, 0.11);
-    setTimeout(() => this._tone(920, 0.05, 'sine', 0.001, 0.08), 28);
+    this._later(() => this._tone(920, 0.05, 'sine', 0.001, 0.08), 28);
   }
 
   _menuSelect() {
     const now = this.ctx.currentTime;
     this._noiseBand(0.02, 0.04, 2200, 'highpass', now);
     this._tone(640, 0.16, 'triangle', 0.001, 0.11);
-    setTimeout(() => this._tone(920, 0.13, 'sine', 0.001, 0.15), 34);
-    setTimeout(() => this._tone(1240, 0.06, 'sine', 0.001, 0.09), 78);
+    this._later(() => this._tone(920, 0.13, 'sine', 0.001, 0.15), 34);
+    this._later(() => this._tone(1240, 0.06, 'sine', 0.001, 0.09), 78);
   }
 
   _menuConfirm() {
@@ -253,8 +341,8 @@ export class SoundEngine {
     this._tone(196, 0.08, 'sine', 0.001, 0.18);
     this._tone(520, 0.17, 'triangle', 0.001, 0.15);
     this._noiseBand(0.018, 0.05, 1600, 'bandpass', now + 0.01);
-    setTimeout(() => this._tone(780, 0.15, 'sine', 0.001, 0.2), 55);
-    setTimeout(() => this._tone(1120, 0.11, 'sine', 0.001, 0.28), 125);
+    this._later(() => this._tone(780, 0.15, 'sine', 0.001, 0.2), 55);
+    this._later(() => this._tone(1120, 0.11, 'sine', 0.001, 0.28), 125);
   }
 
   // ── Role selection click (Play / Spectator choice buttons) ──────────────
@@ -273,7 +361,7 @@ export class SoundEngine {
     bodyGain.gain.setValueAtTime(0.0001, now);
     bodyGain.gain.exponentialRampToValueAtTime(0.28, now + 0.003);
     bodyGain.gain.exponentialRampToValueAtTime(0.001, now + 0.072);
-    body.connect(bodyGain); bodyGain.connect(this.ctx.destination);
+    body.connect(bodyGain); this._out(bodyGain);
     body.start(now); body.stop(now + 0.08);
 
     // ── Layer 2: Click transient — tight bandpass noise burst ──
@@ -292,7 +380,7 @@ export class SoundEngine {
     snapGain.gain.setValueAtTime(0.0001, now);
     snapGain.gain.exponentialRampToValueAtTime(0.13, now + 0.0015);
     snapGain.gain.exponentialRampToValueAtTime(0.001, now + 0.022);
-    snap.connect(snapBp); snapBp.connect(snapGain); snapGain.connect(this.ctx.destination);
+    snap.connect(snapBp); snapBp.connect(snapGain); this._out(snapGain);
     snap.start(now); snap.stop(now + 0.025);
   }
 
@@ -315,7 +403,7 @@ export class SoundEngine {
     whooshGain.gain.setValueAtTime(0.0001, now);
     whooshGain.gain.exponentialRampToValueAtTime(0.55, now + 0.015);
     whooshGain.gain.exponentialRampToValueAtTime(0.001, now + 0.21);
-    whoosh.connect(whooshBp); whooshBp.connect(whooshGain); whooshGain.connect(this.ctx.destination);
+    whoosh.connect(whooshBp); whooshBp.connect(whooshGain); this._out(whooshGain);
     whoosh.start(now); whoosh.stop(now + 0.23);
 
     // ── Layer 2: Metallic scrape — sawtooth with high-freq crackle ──
@@ -330,7 +418,7 @@ export class SoundEngine {
     scrapeGain.gain.setValueAtTime(0.0001, now);
     scrapeGain.gain.exponentialRampToValueAtTime(0.07, now + 0.01);
     scrapeGain.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
-    scrape.connect(scrapeHp); scrapeHp.connect(scrapeGain); scrapeGain.connect(this.ctx.destination);
+    scrape.connect(scrapeHp); scrapeHp.connect(scrapeGain); this._out(scrapeGain);
     scrape.start(now); scrape.stop(now + 0.19);
 
     // ── Layer 3: Air displacement crack at the end ──
@@ -347,7 +435,7 @@ export class SoundEngine {
     crackGain.gain.setValueAtTime(0.0001, now + 0.13);
     crackGain.gain.exponentialRampToValueAtTime(0.28, now + 0.135);
     crackGain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
-    crack.connect(crackHp); crackHp.connect(crackGain); crackGain.connect(this.ctx.destination);
+    crack.connect(crackHp); crackHp.connect(crackGain); this._out(crackGain);
     crack.start(now + 0.13); crack.stop(now + 0.2);
   }
 
@@ -363,7 +451,7 @@ export class SoundEngine {
     thudGain.gain.setValueAtTime(0.0001, now);
     thudGain.gain.exponentialRampToValueAtTime(0.45, now + 0.004);
     thudGain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
-    thud.connect(thudGain); thudGain.connect(this.ctx.destination);
+    thud.connect(thudGain); this._out(thudGain);
     thud.start(now); thud.stop(now + 0.15);
 
     // ── Layer 2: Wet impact noise — bandpass around the "punch" freq ──
@@ -382,7 +470,7 @@ export class SoundEngine {
     wetGain.gain.setValueAtTime(0.0001, now);
     wetGain.gain.exponentialRampToValueAtTime(0.32, now + 0.006);
     wetGain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
-    wet.connect(wetBp); wetBp.connect(wetGain); wetGain.connect(this.ctx.destination);
+    wet.connect(wetBp); wetBp.connect(wetGain); this._out(wetGain);
     wet.start(now); wet.stop(now + 0.16);
 
     // ── Layer 3: Crispy high bite — adds the cutting sensation ──
@@ -400,7 +488,7 @@ export class SoundEngine {
     biteGain.gain.setValueAtTime(0.0001, now);
     biteGain.gain.exponentialRampToValueAtTime(0.18, now + 0.003);
     biteGain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
-    bite.connect(biteHp); biteHp.connect(biteGain); biteGain.connect(this.ctx.destination);
+    bite.connect(biteHp); biteHp.connect(biteGain); this._out(biteGain);
     bite.start(now); bite.stop(now + 0.07);
   }
 
@@ -429,7 +517,7 @@ export class SoundEngine {
     shimGain.gain.setValueAtTime(0.0001, now);
     shimGain.gain.exponentialRampToValueAtTime(0.14, now + 0.35);
     shimGain.gain.exponentialRampToValueAtTime(0.001, now + 0.88);
-    shim.connect(shimBp); shimBp.connect(shimGain); shimGain.connect(this.ctx.destination);
+    shim.connect(shimBp); shimBp.connect(shimGain); this._out(shimGain);
     shim.start(now); shim.stop(now + 0.92);
 
     // ── Layer 2: Inharmonic glass resonators — staggered entry, long ring ──
@@ -449,7 +537,7 @@ export class SoundEngine {
       g2.gain.setValueAtTime(0.0001, now + delay);
       g2.gain.exponentialRampToValueAtTime(partialGains[i], now + delay + 0.07);
       g2.gain.exponentialRampToValueAtTime(0.001, now + delay + 0.72 - i * 0.05);
-      osc.connect(g2); g2.connect(this.ctx.destination);
+      osc.connect(g2); this._out(g2);
       osc.start(now + delay); osc.stop(now + delay + 0.8);
     });
 
@@ -462,11 +550,11 @@ export class SoundEngine {
     cryoGain.gain.setValueAtTime(0.0001, now);
     cryoGain.gain.exponentialRampToValueAtTime(0.09, now + 0.04);
     cryoGain.gain.exponentialRampToValueAtTime(0.001, now + 0.55);
-    cryo.connect(cryoGain); cryoGain.connect(this.ctx.destination);
+    cryo.connect(cryoGain); this._out(cryoGain);
     cryo.start(now); cryo.stop(now + 0.6);
 
     // ── Layer 4: Final "set" ping — glass locks into place ──
-    setTimeout(() => {
+    this._later(() => {
       if (!this.ctx) return;
       const t = this.ctx.currentTime;
       const ping = this.ctx.createOscillator();
@@ -477,7 +565,7 @@ export class SoundEngine {
       pingGain.gain.setValueAtTime(0.0001, t);
       pingGain.gain.exponentialRampToValueAtTime(0.055, t + 0.008);
       pingGain.gain.exponentialRampToValueAtTime(0.001, t + 0.38);
-      ping.connect(pingGain); pingGain.connect(this.ctx.destination);
+      ping.connect(pingGain); this._out(pingGain);
       ping.start(t); ping.stop(t + 0.42);
     }, 520);
   }
@@ -494,7 +582,7 @@ export class SoundEngine {
     crackGain.gain.setValueAtTime(0.0001, now);
     crackGain.gain.exponentialRampToValueAtTime(0.5, now + 0.003);
     crackGain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
-    crackOsc.connect(crackGain); crackGain.connect(this.ctx.destination);
+    crackOsc.connect(crackGain); this._out(crackGain);
     crackOsc.start(now); crackOsc.stop(now + 0.06);
 
     // ── Layer 2: Main glass shatter — burst of high noise ──
@@ -512,7 +600,7 @@ export class SoundEngine {
     shatterGain.gain.setValueAtTime(0.0001, now + 0.005);
     shatterGain.gain.exponentialRampToValueAtTime(0.38, now + 0.01);
     shatterGain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
-    shatter.connect(shatterHp); shatterHp.connect(shatterGain); shatterGain.connect(this.ctx.destination);
+    shatter.connect(shatterHp); shatterHp.connect(shatterGain); this._out(shatterGain);
     shatter.start(now + 0.005); shatter.stop(now + 0.3);
 
     // ── Layer 3: Cascading glass shards — 5 high-freq resonators falling ──
@@ -527,7 +615,7 @@ export class SoundEngine {
       shardGain.gain.setValueAtTime(0.0001, now + delay);
       shardGain.gain.exponentialRampToValueAtTime(0.06, now + delay + 0.005);
       shardGain.gain.exponentialRampToValueAtTime(0.001, now + delay + 0.2);
-      shard.connect(shardGain); shardGain.connect(this.ctx.destination);
+      shard.connect(shardGain); this._out(shardGain);
       shard.start(now + delay); shard.stop(now + delay + 0.24);
     });
 
@@ -540,7 +628,7 @@ export class SoundEngine {
     subGain.gain.setValueAtTime(0.0001, now);
     subGain.gain.exponentialRampToValueAtTime(0.22, now + 0.005);
     subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
-    sub.connect(subGain); subGain.connect(this.ctx.destination);
+    sub.connect(subGain); this._out(subGain);
     sub.start(now); sub.stop(now + 0.14);
   }
 
@@ -556,7 +644,7 @@ export class SoundEngine {
     bangGain.gain.setValueAtTime(0.0001, now);
     bangGain.gain.exponentialRampToValueAtTime(0.55, now + 0.002);
     bangGain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
-    bang.connect(bangGain); bangGain.connect(this.ctx.destination);
+    bang.connect(bangGain); this._out(bangGain);
     bang.start(now); bang.stop(now + 0.1);
 
     // ── Layer 2: High crack — the bullet breaking the sound barrier ──
@@ -573,7 +661,7 @@ export class SoundEngine {
     crackGain.gain.setValueAtTime(0.0001, now);
     crackGain.gain.exponentialRampToValueAtTime(0.42, now + 0.001);
     crackGain.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
-    crack.connect(crackHp); crackHp.connect(crackGain); crackGain.connect(this.ctx.destination);
+    crack.connect(crackHp); crackHp.connect(crackGain); this._out(crackGain);
     crack.start(now); crack.stop(now + 0.05);
 
     // ── Layer 3: Mid body noise — the body of the shot ──
@@ -592,11 +680,11 @@ export class SoundEngine {
     bodyGain.gain.setValueAtTime(0.0001, now + 0.005);
     bodyGain.gain.exponentialRampToValueAtTime(0.28, now + 0.012);
     bodyGain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
-    body.connect(bodyBp); bodyBp.connect(bodyGain); bodyGain.connect(this.ctx.destination);
+    body.connect(bodyBp); bodyBp.connect(bodyGain); this._out(bodyGain);
     body.start(now + 0.005); body.stop(now + 0.2);
 
     // ── Layer 4: Room tail — simulated reverb decay ──
-    setTimeout(() => {
+    this._later(() => {
       if (!this.ctx) return;
       const t = this.ctx.currentTime;
       const tailSize = Math.floor(this.ctx.sampleRate * 0.35);
@@ -611,7 +699,7 @@ export class SoundEngine {
       const tailGain = this.ctx.createGain();
       tailGain.gain.setValueAtTime(0.12, t);
       tailGain.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
-      tail.connect(tailLp); tailLp.connect(tailGain); tailGain.connect(this.ctx.destination);
+      tail.connect(tailLp); tailLp.connect(tailGain); this._out(tailGain);
       tail.start(t); tail.stop(t + 0.37);
     }, 55);
   }
@@ -632,7 +720,7 @@ export class SoundEngine {
     rumbleGain.gain.exponentialRampToValueAtTime(0.001, now + 1.7);
     const rumbleLp = this.ctx.createBiquadFilter();
     rumbleLp.type = 'lowpass'; rumbleLp.frequency.value = 180;
-    rumble.connect(rumbleLp); rumbleLp.connect(rumbleGain); rumbleGain.connect(this.ctx.destination);
+    rumble.connect(rumbleLp); rumbleLp.connect(rumbleGain); this._out(rumbleGain);
     rumble.start(now); rumble.stop(now + 1.8);
 
     // ── Chord swell — village ambience rises ──
@@ -650,7 +738,7 @@ export class SoundEngine {
       gain.gain.setValueAtTime(0.0001, now);
       gain.gain.exponentialRampToValueAtTime(0.052, now + 0.1 + i * 0.03);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 2.1);
-      osc.connect(filter); filter.connect(gain); gain.connect(this.ctx.destination);
+      osc.connect(filter); filter.connect(gain); this._out(gain);
       osc.start(now + i * 0.02); osc.stop(now + 2.2);
     });
 
@@ -670,30 +758,51 @@ export class SoundEngine {
     windGain.gain.setValueAtTime(0.0001, now + 0.05);
     windGain.gain.exponentialRampToValueAtTime(0.055, now + 0.18);
     windGain.gain.exponentialRampToValueAtTime(0.001, now + 0.9);
-    wind.connect(windBp); windBp.connect(windGain); windGain.connect(this.ctx.destination);
+    wind.connect(windBp); windBp.connect(windGain); this._out(windGain);
     wind.start(now + 0.05); wind.stop(now + 0.95);
 
     // ── Bell toll — village bell welcomes / warns you ──
     this._tone(73.42, 0.14, 'sine', 0.01, 0.7);
-    setTimeout(() => {
+    this._later(() => {
       if (!this.ctx) return;
       this._tone(659.25, 0.07, 'sine', 0.01, 0.9);
     }, 220);
-    setTimeout(() => {
+    this._later(() => {
       if (!this.ctx) return;
       this._tone(830.61, 0.055, 'triangle', 0.01, 1.1);
     }, 390);
   }
 
   // ── Ambient village ───────────────────────────────────────────────────────
+  // Public API is intent-based and idempotent: repeated playAmbient() calls
+  // never create a second loop, and stopAmbient() always leaves zero loops.
   playAmbient() {
-    if (this.muted) return;
-    if (!this.ctx) {
-      // ctx doesn't exist yet — set a flag so _onFirstGesture starts ambient
-      this._ambientWanted = true;
-      return;
-    }
-    if (this.ambientNode) return;
+    this._ambientWanted = true;
+    this._syncAmbient();
+  }
+
+  stopAmbient() {
+    this._ambientWanted = false;
+    this._stopAmbientNow();
+  }
+
+  // Reconcile the actual node with (intent × mute × scene).
+  _syncAmbient() {
+    if (this._shouldAmbient()) this._startAmbientNow();
+    else this._stopAmbientNow();
+  }
+
+  _shouldAmbient() {
+    return this._ambientWanted
+      && !this.muted
+      && AMBIENT_SCENES[this.scene] !== false
+      && this._gestureFired
+      && !!this.ctx;
+  }
+
+  _startAmbientNow() {
+    if (this.ambientNode) return; // already looping — never stack a second bed
+    if (!this.ctx) return;
     const bufSize = this.ctx.sampleRate * 2;
     const buf = this.ctx.createBuffer(1, bufSize, this.ctx.sampleRate);
     const data = buf.getChannelData(0);
@@ -710,16 +819,39 @@ export class SoundEngine {
     filter.frequency.value = 400;
     source.connect(filter);
     filter.connect(gainNode);
-    gainNode.connect(this.ctx.destination);
+    this._out(gainNode);
     source.start();
-    this.ambientNode = { source, gainNode };
+    this.ambientNode = { source, gainNode, filter };
   }
 
-  stopAmbient() {
-    if (this.ambientNode) {
-      try { this.ambientNode.source.stop(); } catch (e) {}
-      this.ambientNode = null;
-    }
+  _stopAmbientNow() {
+    if (!this.ambientNode) return;
+    const { source, gainNode, filter } = this.ambientNode;
+    this.ambientNode = null;
+    try { source.stop(); } catch (e) {}
+    try { source.disconnect(); } catch (e) {}
+    try { filter?.disconnect(); } catch (e) {}
+    try { gainNode?.disconnect(); } catch (e) {}
+  }
+
+  // ── Delayed one-shots ─────────────────────────────────────────────────────
+  // setTimeout-based components (bird chirps, owl hoots, note clusters) are
+  // tracked so mute / scene changes can defuse them before they fire.
+  _later(fn, delayMs) {
+    const epoch = this._epoch;
+    const id = setTimeout(() => {
+      this._timers.delete(id);
+      if (this.muted || this._epoch !== epoch) return;
+      try { fn(); } catch (e) {}
+    }, delayMs);
+    this._timers.add(id);
+    return id;
+  }
+
+  _cancelDelayed() {
+    this._epoch++;
+    for (const id of this._timers) clearTimeout(id);
+    this._timers.clear();
   }
 
   // ── Helpers ───────────────────────────────────────────────────────────────
@@ -732,7 +864,7 @@ export class SoundEngine {
     gainNode.gain.linearRampToValueAtTime(gain, this.ctx.currentTime + attackTime);
     gainNode.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + duration);
     osc.connect(gainNode);
-    gainNode.connect(this.ctx.destination);
+    this._out(gainNode);
     osc.start();
     osc.stop(this.ctx.currentTime + duration + 0.05);
   }
@@ -748,7 +880,7 @@ export class SoundEngine {
     gainNode.gain.setValueAtTime(gain, this.ctx.currentTime);
     gainNode.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + duration);
     src.connect(gainNode);
-    gainNode.connect(this.ctx.destination);
+    this._out(gainNode);
     src.start();
   }
 
@@ -768,7 +900,7 @@ export class SoundEngine {
     gainNode.gain.exponentialRampToValueAtTime(0.001, when + duration);
     src.connect(filter);
     filter.connect(gainNode);
-    gainNode.connect(this.ctx.destination);
+    this._out(gainNode);
     src.start(when);
     src.stop(when + duration + 0.02);
   }
@@ -782,7 +914,7 @@ export class SoundEngine {
     osc.frequency.setValueAtTime(2800, this.ctx.currentTime + 0.1);
     gain.gain.setValueAtTime(0.1, this.ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + 0.2);
-    osc.connect(gain); gain.connect(this.ctx.destination);
+    osc.connect(gain); this._out(gain);
     osc.start(); osc.stop(this.ctx.currentTime + 0.25);
   }
 
@@ -794,7 +926,7 @@ export class SoundEngine {
     osc.frequency.setValueAtTime(260, this.ctx.currentTime + 0.2);
     gain.gain.setValueAtTime(0.15, this.ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + 0.8);
-    osc.connect(gain); gain.connect(this.ctx.destination);
+    osc.connect(gain); this._out(gain);
     osc.start(); osc.stop(this.ctx.currentTime + 0.9);
   }
 }

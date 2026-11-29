@@ -7,7 +7,8 @@
     "build": "vite build",
     "build:prod": "vite build --mode production",
     "preview": "vite preview",
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node tests/sound-engine.test.mjs"
   },
   "dependencies": {
     "express": "^4.18.2",

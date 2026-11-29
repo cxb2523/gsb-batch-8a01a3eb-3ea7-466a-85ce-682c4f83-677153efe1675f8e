@@ -970,7 +970,9 @@ export class GameEngine {
     setTimeout(() => { document.getElementById('lobby').style.display = 'none'; }, 800);
     document.getElementById('game-ui').classList.add('active');
     setGameActive(true);
-    this.soundEngine.stopAmbient();
+    // Tell the audio layer which scene is active — ambient follows the scene
+    // instead of the caller poking playAmbient()/stopAmbient() ad hoc.
+    this.soundEngine.setScene('village');
     this.soundEngine.play('enterVillage');
 
     const players = this._setupPlayers(config);
@@ -3759,6 +3761,8 @@ export class GameEngine {
 
   _gameOver(winner) {
     this.state.phase = 'GAMEOVER';
+    // Settlement screen: ambient bed stops with the scene, delayed cues die.
+    this.soundEngine.setScene('gameover');
     this.soundEngine.play(winner === 'town' ? 'gameOverTown' : 'gameOverMafia');
     this.cinCamera.playGameOverSweep();
     const overlay = document.getElementById('game-over-overlay');
@@ -3804,7 +3808,7 @@ export class GameEngine {
     lobby.style.display = 'flex'; lobby.style.opacity = '0';
     setTimeout(() => { lobby.style.opacity = '1'; lobby.style.transition = 'opacity 0.6s ease'; }, 50);
     setGameActive(false); this.skybox.setDay(); this.cinCamera.setLobbyView();
-    this.soundEngine.playAmbient(); this.voiceEngine?.stop(); this.state = null; this._spectateMode = false;
+    this.soundEngine.setScene('lobby'); this.voiceEngine?.stop(); this.state = null; this._spectateMode = false;
     document.getElementById('start-btn').disabled = false;
     document.getElementById('start-btn').classList.remove('loading');
   }
