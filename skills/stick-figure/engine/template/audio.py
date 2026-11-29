@@ -3,14 +3,39 @@ from scipy import signal
 SR = 44100
 import json as _j, os as _os
 WARP = _j.load(open('audio/warp.json')) if _os.path.exists('audio/warp.json') else None
+# Shared time mapping: the exact same piecewise-linear anchor rule as warpMap() in web/main.js,
+# so every SFX/music cue lands on the same timeline instant as the picture action it belongs to.
+# Works on scalars and numpy arrays (whole cue blocks can be remapped in one call).
 def toNew(x):
     if not WARP: return x
-    A = WARP['anchors']
-    if x <= A[0][0]: return x - A[0][0] + A[0][1]
+    A = WARP['anchors']; a0, al = A[0], A[-1]
+    x = np.asarray(x, dtype=float); out = np.empty(np.shape(x), dtype=float)
+    xf, flat = x.reshape(-1), out.reshape(-1)
+    flat[:] = xf - a0[0] + a0[1]                                  # extrapolate before first anchor
     for i in range(len(A) - 1):
-        if x <= A[i + 1][0]: k = (x - A[i][0]) / (A[i + 1][0] - A[i][0]); return A[i][1] + k * (A[i + 1][1] - A[i][1])
-    return x - A[-1][0] + A[-1][1]
-DUR = (WARP['new_end'] + 0.6 if WARP else 37.4) + 0.6
+        m = xf > A[i][0]
+        k = (xf[m] - A[i][0]) / (A[i + 1][0] - A[i][0])
+        flat[m] = A[i][1] + k * (A[i + 1][1] - A[i][1])
+    m = xf > al[0]; flat[m] = xf[m] - al[0] + al[1]              # extrapolate after last anchor
+    return float(out) if np.ndim(x) == 0 else out
+# Inverse mapping (new time -> old time), mirroring toOld() in web/main.js. Anchors are strictly
+# increasing, so the same piecewise-linear rule applies with the anchor columns swapped.
+def toOld(y):
+    if not WARP: return y
+    A = WARP['anchors']; a0, al = A[0], A[-1]
+    y = np.asarray(y, dtype=float); out = np.empty(np.shape(y), dtype=float)
+    yf, flat = y.reshape(-1), out.reshape(-1)
+    flat[:] = yf - a0[1] + a0[0]
+    for i in range(len(A) - 1):
+        m = yf > A[i][1]
+        k = (yf[m] - A[i][1]) / (A[i + 1][1] - A[i][1])
+        flat[m] = A[i][0] + k * (A[i + 1][0] - A[i][0])
+    m = yf > al[1]; flat[m] = yf[m] - al[1] + al[0]
+    return float(out) if np.ndim(y) == 0 else out
+# Picture length in seconds: main.js renders new_end + 0.6 under warp, SHOTS[-1].end (37.4)
+# otherwise. The warp mix is exactly picture-length (no clipping/padded silence at the mux);
+# the linear path keeps its historical tail (trimmed by -shortest), so its output is unchanged.
+DUR = (WARP['new_end'] + 0.6 if WARP else 37.4 + 0.6)
 N = int(DUR * SR)
 rng = np.random.default_rng(3)
 def T(n): return np.arange(n) / SR
@@ -223,7 +248,15 @@ vo = hp(vo, 90)
 envv = np.abs(signal.hilbert(vo)); envv = lp(envv, 20)
 gain = np.where(envv > .15, (.15 / np.maximum(envv, 1e-6)) ** .4, 1.0); vo = vo * gain
 vo = vo / np.max(np.abs(vo)) * .9
-VO = np.zeros(N); VO[:min(N, len(vo))] = vo[:N]
+# Remap the voice onto the new timeline with the same anchors. The picture samples old frame
+# t=toOld(tNew); the voice does the audio equivalent: each new-frame instant reads its old-time
+# sample. Piecewise-linear resampling shifts timing without changing pitch.
+VO = np.zeros(N)
+if WARP:
+    old_t = toOld(np.arange(N) / SR)
+    VO[:] = np.interp(old_t * SR, np.arange(len(vo)), vo, left=0.0, right=0.0)
+else:
+    VO[:min(N, len(vo))] = vo[:N]
 # duck music under VO
 venv = lp(np.abs(VO), 6); vtrack = np.clip(venv / .05, 0, 1)
 duck = 1 - .55 * vtrack

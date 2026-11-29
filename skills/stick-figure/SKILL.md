@@ -40,6 +40,8 @@ A reel is one folder:
 
 **Timing:** `audio/words_ref.json` is the voice the shots were timed against. When the voice changes but the words don't, `make.sh` warps the shots onto the new take, so a new recording needs no edits. If the script changes, delete `audio/words_ref.json` (the next take becomes the reference) and re-time `shots.js`.
 
+**Time remap (`audio/warp.json`):** when present, its `anchors` (old-time → new-time pairs) drive one shared piecewise-linear mapping used by the picture (`web/main.js`), every SFX/music cue and the voiceover (`audio.py`), and the caption chunks, which are re-packed on the new timeline so no frame shows two captions. The warp mix is exactly the picture length (`new_end + 0.6 s`); without `warp.json` everything stays on the linear timeline and output is unchanged.
+
 ## Steps
 1. **Script.** About 110 to 120 words for 38 to 40 seconds, one idea per sentence: a "what if" hook, the common belief, a turn on "But", examples that build, one shot that shows the mechanism, and a payoff that answers the hook. Show it to the user before animating.
 2. **Facts.** Check every claim with sources. Hedge theories ("scientists think").

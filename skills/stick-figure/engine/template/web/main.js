@@ -24,6 +24,21 @@ const CHUNKS = (() => {
   ch.forEach((c, i) => { const n = ch[i + 1]; c.e = n && n.s - c.e < .5 ? n.s : c.e + .25; });
   return ch;
 })();
+// Time remap for captions: move each chunk onto the new timeline with the same anchors the
+// picture and audio use, then re-pack neighbours. Compression can make two chunks overlap on one
+// frame; expansion can leave a dead-air gap. Collapse overlaps (split at the midpoint), stretch
+// across small gaps, and clamp the tail to the render length, so any frame shows at most one caption.
+if (WARP) {
+  const GAP_MAX = .5, GAP_TARGET = .15, MIN_LEN = .05;
+  CHUNKS.forEach(c => { c.s = toNew(c.s); c.e = toNew(c.e); });
+  for (let i = 0; i < CHUNKS.length - 1; i++) {
+    const c = CHUNKS[i], n = CHUNKS[i + 1];
+    if (n.s <= c.e) { const mid = (c.e + n.s) / 2; c.e = clamp(mid, c.s + MIN_LEN, Math.max(c.s + MIN_LEN, n.s - MIN_LEN)); n.s = c.e; }
+    else if (n.s - c.e > GAP_MAX) { c.e = n.s - GAP_TARGET; }
+  }
+  const last = CHUNKS[CHUNKS.length - 1];
+  if (last.e > DUR) last.e = DUR;
+}
 // caption style: all lowercase, no punctuation (hyphens become spaces; letters, digits and % stay)
 const capText = s => s.toLowerCase().replace(/[-\u2013\u2014]/g, ' ').replace(/[^\p{L}\p{N}% ]/gu, '').replace(/\s+/g, ' ').trim();
 function drawCaption(ctx, t) {
