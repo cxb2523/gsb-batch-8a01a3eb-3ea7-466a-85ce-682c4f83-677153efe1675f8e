@@ -7,6 +7,7 @@
 //ini_set('display_errors', 1);
 $iconWidth = 15;
 $killLink = "<a href='javascript: killAudio()'><img src='images/stop.png' width='" . $iconWidth . "' style='margin-right:10px'/>kill playing audio</a><br>";
+$playStatus = "<span id='playStatus' class='playStatus'></span>";
 ?>
 <!DOCTYPE html>
 <html>
@@ -75,6 +76,7 @@ $killLink = "<a href='javascript: killAudio()'><img src='images/stop.png' width=
 		</div>
 		<div style='display:inline-block;margin-left:80px'>
 			<?php echo $killLink;?>
+			<?php echo $playStatus;?>
 		</div>
 	</div>
 	<div id='dataTable'></div>

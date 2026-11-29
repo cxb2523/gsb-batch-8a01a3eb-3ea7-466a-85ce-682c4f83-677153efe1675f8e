@@ -119,3 +119,7 @@ ul {
 #recordingslist audio { 
 	display: block; margin-bottom: 10px; 
 }
+.playStatus {
+	margin-left: 10px;
+	font-style: italic;
+}

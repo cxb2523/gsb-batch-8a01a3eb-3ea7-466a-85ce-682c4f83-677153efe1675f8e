@@ -179,40 +179,92 @@ function deleteFile(filename) {
 	}
 }
 	
+var playRequestInFlight = false;
+var audioIsPlaying = false;
+
+function setPlayStatus(message, isError) {
+	var el = document.getElementById('playStatus');
+	if(el) {
+		el.innerHTML = message || '';
+		el.style.color = isError ? 'red' : '';
+	}
+	if(message) {
+		console.log(message);
+	}
+}
+
 function serverPlay(filename) {
+	if(playRequestInFlight) {
+		setPlayStatus('A play/stop request is already in progress, please wait.', true);
+		return;
+	}
+	playRequestInFlight = true;
+	setPlayStatus('Starting playback of ' + filename + ' ...');
 	var xmlhttp = new XMLHttpRequest();
-		xmlhttp.onreadystatechange = function() {
-			if (xmlhttp.readyState == 4 && xmlhttp.status == 200) {
-			console.log('responseText:' + xmlhttp.responseText);
-			try {
-				var data = JSON.parse(xmlhttp.responseText);
-			} catch(err) {
-				console.log(err.message + " in " + xmlhttp.responseText);
-				return;
-			}
-			callback(data);
+	xmlhttp.onreadystatechange = function() {
+		if (xmlhttp.readyState != 4) {
+			return;
 		}
+		playRequestInFlight = false;
+		if (xmlhttp.status != 200) {
+			audioIsPlaying = false;
+			setPlayStatus('Playback request failed (HTTP ' + xmlhttp.status + ').', true);
+			alert('Could not play ' + filename + ': server returned HTTP ' + xmlhttp.status);
+			return;
+		}
+		var data;
+		try {
+			data = JSON.parse(xmlhttp.responseText);
+		} catch(err) {
+			audioIsPlaying = false;
+			setPlayStatus('Playback failed: could not understand the server response.', true);
+			alert('Could not play ' + filename + ': ' + err.message);
+			return;
+		}
+		if(data.error) {
+			audioIsPlaying = false;
+			setPlayStatus('Playback failed: ' + data.error, true);
+			alert('Could not play ' + filename + ': ' + data.error);
+			return;
+		}
+		audioIsPlaying = true;
+		setPlayStatus('Playing on megaphone: ' + filename);
+		populateDataTable(currentDir);
 	};
-	
+
 	let url = "play.php?file=" + encodeURI(filename);
 	xmlhttp.open("GET", url, true);
 	xmlhttp.send();
 }
-  
+
 function killAudio() {
-	var xmlhttp = new XMLHttpRequest();
+	if(playRequestInFlight) {
+		setPlayStatus('A play/stop request is already in progress, please wait.', true);
+		return;
+	}
+	playRequestInFlight = true;
 	audio.location = 'images/folder.png'; //make the audio iframe an image to silence it
-	   xmlhttp.onreadystatechange = function() {
-	       if (xmlhttp.readyState == 4 && xmlhttp.status == 200) {
-	           console.log('responseText:' + xmlhttp.responseText);
-	           try {
-	               var data = JSON.parse(xmlhttp.responseText);
-	           } catch(err) {
-	               console.log(err.message + " in " + xmlhttp.responseText);
-	               return;
-	           }
-	           callback(data);
-	       }
+	var xmlhttp = new XMLHttpRequest();
+	xmlhttp.onreadystatechange = function() {
+		if (xmlhttp.readyState != 4) {
+			return;
+		}
+		playRequestInFlight = false;
+		//whether it stopped or there was nothing playing, we are idle now
+		audioIsPlaying = false;
+		if (xmlhttp.status != 200) {
+			setPlayStatus('Stop request failed (HTTP ' + xmlhttp.status + ').', true);
+			alert('Could not stop audio: server returned HTTP ' + xmlhttp.status);
+		} else {
+			try {
+				var data = JSON.parse(xmlhttp.responseText);
+				setPlayStatus(data.message || 'Playback stopped.');
+			} catch(err) {
+				setPlayStatus('Stop failed: could not understand the server response.', true);
+				alert('Could not stop audio: ' + err.message);
+			}
+		}
+		populateDataTable(currentDir);
 	};
 	let url = "play.php?mode=kill";
 	xmlhttp.open("GET", url, true);

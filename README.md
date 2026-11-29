@@ -15,7 +15,16 @@ Here's what the web-based UI looks like as served from the Apache web server run
 
 This code is written without JQuery or any frameworks, so anyone interested in the basics of building a simplest-possible website that is a javascript-driven frontend interacting with a file system (not, in this case, a database) may find this code illuminating.
 
-Not included here are a number of cron jobs designed to clean up the various messes that can result when the megaphone relay is turned on but then not turned off.  I couldn't figure out a better way to kill playing audio than just restarting Apache, though of course this results in messes as well (which those cron jobs are designed to clean up). 
+Not included here are a number of cron jobs designed to clean up the various messes that can result when the megaphone relay is turned on but then not turned off.
+
+Playback is now session-based instead of the old "restart Apache to stop the noise" approach: `play.php` records each playback in a session file (`.disturbatron_session.json`, containing the pid), a new play request terminates and waits for the previous session before starting, and `play.php?mode=kill` terminates only the current session. `play.py` releases the megaphone relay (GPIO 24) and removes the session marker on normal completion, on termination (SIGTERM/SIGINT) and on errors, so the relay can't be left energized by a killed or crashed playback.
+
+`play.py` can be tested without Raspberry Pi hardware via an injectable fake GPIO and a playback simulator:
+
+```
+python play.py some.wav --fake-gpio --gpio-log gpio.jsonl --simulate-playback 5
+python test_play.py   # verifies: normal completion, cancel mid-play, repeated cancel
+```
 
 # Hardware Notes: 
 GPIO #24 controls the relay powering the megaphone.
