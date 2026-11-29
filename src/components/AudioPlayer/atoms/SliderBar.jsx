@@ -2,7 +2,12 @@ import React from "react";
 import Slider from "@mui/material/Slider";
 import { useTheme } from "@mui/material/styles";
 
-const SliderBar = ({ value, onchange = () => {}, position = "" }) => {
+const SliderBar = ({
+  value,
+  onchange = () => {},
+  position = "",
+  disabled = false,
+}) => {
   const theme = useTheme();
   return (
     <Slider
@@ -10,6 +15,7 @@ const SliderBar = ({ value, onchange = () => {}, position = "" }) => {
       size="small"
       value={value}
       onChange={onchange}
+      disabled={disabled}
       sx={{
         position: { position },
         color: theme.palette.mode === "dark" ? "#fff" : "#007aff",

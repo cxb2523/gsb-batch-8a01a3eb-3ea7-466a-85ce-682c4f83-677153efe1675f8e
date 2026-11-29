@@ -18,6 +18,8 @@ const SongDownloader = ({ songId }) => {
   const { data, isLoading, isError } = useQuery({
     queryKey: ["singleSong", songId],
     queryFn: () => musicApi.SingleSong(songId),
+    // No current track: do not fire a request for an empty id.
+    enabled: Boolean(songId),
   });
   const [offsetValue, setOffsetValue] = useState(132);
 

@@ -5,6 +5,7 @@ import SongHeader from "./song/SongHeader";
 import { PlaySong } from "../redux/slice/playerSlicer";
 import { useDispatch } from "react-redux";
 import Image from "./ui/Image";
+import useObjectUrl from "../hooks/useObjectUrl";
 const Actions = lazy(() => import("./song/orgranism/Actions"));
 
 const SingleSongList = ({
@@ -21,6 +22,9 @@ const SingleSongList = ({
   offline = false,
 }) => {
   const dispatch = useDispatch();
+  // Downloaded covers live in IndexedDB as Blobs: create one address per blob
+  // and release it when the row unmounts or the blob changes.
+  const offlineCoverUrl = useObjectUrl(offline ? image : null);
   function ArtistFormatter(artistss) {
     let arr = artistss.map((item) => item.name);
     return arr;
@@ -65,7 +69,7 @@ const SingleSongList = ({
           onClick={() => dispatch(PlaySong({ id, upcomingSongs }))}
         >
           <Image
-            src={offline ? URL.createObjectURL(image) : image[1]?.url}
+            src={offline ? offlineCoverUrl : image[1]?.url}
             alt={name}
             className="w-14 h-14 rounded-lg"
           />

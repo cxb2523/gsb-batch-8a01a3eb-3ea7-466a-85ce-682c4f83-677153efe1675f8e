@@ -5,12 +5,9 @@ import { AnimatePresence } from "framer-motion";
 import { useSelector, useDispatch } from "react-redux";
 import { useMutation } from "@tanstack/react-query";
 import userApis from "../../Api/userApi";
-import musicApi from "../../Api/Api";
-import { db } from "../../App";
 import { KeyboardDoubleArrowDownSharp } from "@mui/icons-material";
 import { useSwipeable } from "react-swipeable";
 import { ToggleRightSidebar } from "../../redux/slice/playerSlicer";
-import { useLiveQuery } from "dexie-react-hooks";
 import {
   Header,
   FavoriteBtn,
@@ -23,17 +20,32 @@ import {
 import TimeAndSlider from "./organism/TimeAndSlider";
 import { createPortal } from "react-dom";
 import Disk from "../assets/Disk";
+import useCurrentSong from "../../hooks/useCurrentSong";
+
+// Portals are only rendered once mounted and only when the target exists, so
+// the player never crashes when the bottom bar is not on the page.
+const renderPortal = (id, node) => {
+  const target =
+    typeof document === "undefined" ? null : document.getElementById(id);
+  if (!target) return null;
+  return createPortal(node, target);
+};
 
 const AudioPlayer = () => {
-  const { playingSongId } = useSelector((state) => state.player);
-  const offlineSongs = useLiveQuery(() => db.songs.toArray(), []);
+  const { song: current_song } = useCurrentSong();
   const dispatch = useDispatch();
   const user = useSelector((state) => state.user);
   const [showUpNext, setShowUpNext] = useState(false);
   const [paused, setPaused] = useState(true);
   const [coverRadius, setCoverRadius] = useState(false);
+  const [mounted, setMounted] = useState(false);
   const currentAudio = useRef();
-  const [current_song, Setcurrent_song] = useState(null);
+
+  // The bottom bar renders after this component, so its portal hosts only
+  // exist after the first commit: force one re-render once mounted.
+  useEffect(() => {
+    setMounted(true);
+  }, []);
 
   const handlers = useSwipeable({
     onSwiped: (eventData) => console.log("User Swiped!", eventData),
@@ -45,42 +57,16 @@ const AudioPlayer = () => {
   const addRecentSong = useMutation({
     mutationFn: (songId) => userApis.addRecentSong(songId),
   });
-  const getSongDetails = useMutation({
-    mutationFn: (songId) => musicApi.SingleSong(songId),
-    onSuccess: (data) => {
-      Setcurrent_song(data);
-    },
-  });
-
-  useEffect(() => {
-    if (navigator.onLine) {
-      getSongDetails.mutate(playingSongId);
-    } else {
-      if (!offlineSongs) return;
-      const getSong = offlineSongs.filter((item) => item.id === playingSongId);
-      const updatedsong = getSong.map((item) => {
-        return {
-          ...item,
-          url: URL.createObjectURL(item.url),
-          image: [
-            {
-              url: URL.createObjectURL(item.image),
-            },
-          ],
-        };
-      });
-      Setcurrent_song(updatedsong[0]);
-    }
-  }, [playingSongId, offlineSongs]);
 
   useEffect(() => {
     if (current_song?.id && user.islogged) {
       addRecentSong.mutate(current_song.id);
     }
-  }, [current_song]);
+  }, [current_song?.id]);
 
   const handleAudioPlay = () => {
-    if (!current_song) return console.log("No audio");
+    if (!current_song || !currentAudio.current) return console.log("No audio");
+    if (!currentAudio.current.src) return console.log("No audio");
     if (currentAudio.current.paused) {
       currentAudio.current.play();
       setPaused(false);
@@ -96,12 +82,14 @@ const AudioPlayer = () => {
         " px-7 py-2  max-md:rounded-none mt-5 max-md:mt-0 relative boss max-md:h-full "
       }
     >
-      <img
-        src={ImageFetch(current_song)}
-        alt="background"
-        className="absolute inset-0 -z-40 h-full  object-cover opacity-20 blur-md rounded-lg
+      {current_song && (
+        <img
+          src={ImageFetch(current_song)}
+          alt="background"
+          className="absolute inset-0 -z-40 h-full  object-cover opacity-20 blur-md rounded-lg
     "
-      />
+        />
+      )}
 
       <section className="flex flex-col items-center gap-1 max-md:mt-10 ">
         <div className="flex">
@@ -132,8 +120,9 @@ const AudioPlayer = () => {
         ) : (
           <Disk />
         )}
-        {currentAudio.current &&
-          createPortal(
+        {mounted &&
+          renderPortal(
+            "song-image",
             <>
               {current_song ? (
                 <img
@@ -150,31 +139,30 @@ const AudioPlayer = () => {
                   <Disk width={50} height={50} />
                 </div>
               )}
-            </>,
-            document.getElementById("song-image")
+            </>
           )}
 
-        {currentAudio.current &&
-          createPortal(
+        {mounted &&
+          renderPortal(
+            "song-header",
             <>
               <Header
                 name={current_song?.name || ""}
                 artist={current_song?.artists || []}
                 bottom={true}
               />
-            </>,
-            document.getElementById("song-header")
+            </>
           )}
-        {currentAudio.current &&
-          createPortal(
+        {mounted &&
+          renderPortal(
+            "song-downloader",
             <>
               <SongDownloader songId={current_song?.id || ""} />
-            </>,
-            document.getElementById("song-downloader")
+            </>
           )}
 
         <TimeAndSlider
-          current_song={current_song || ""}
+          current_song={current_song}
           setPaused={setPaused}
           currentAudio={currentAudio}
         />
@@ -182,8 +170,9 @@ const AudioPlayer = () => {
           <FavoriteBtn />
           <PreviousBtn />
           <PlayPause paused={paused} handleAudioPlay={handleAudioPlay} />
-          {currentAudio.current &&
-            createPortal(
+          {mounted &&
+            renderPortal(
+              "play-pause",
               <>
                 <PlayPause
                   paused={paused}
@@ -192,8 +181,7 @@ const AudioPlayer = () => {
                   bg="#121010"
                   font="2rem"
                 />
-              </>,
-              document.getElementById("play-pause")
+              </>
             )}
           <NextBtn />
           <RepeatBtn />
