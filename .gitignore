@@ -1,0 +1,7 @@
+node_modules
+*.log
+.idea
+.env
+.vscode
+.npmrc
+.DS_Store
