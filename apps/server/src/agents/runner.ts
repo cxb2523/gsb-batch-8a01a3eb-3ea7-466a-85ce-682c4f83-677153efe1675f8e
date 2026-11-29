@@ -1,0 +1,99 @@
+/**
+ * runner.ts — the async agent decision loop.
+ *
+ * Agents decide every `intervalTicks` (once the city exists, minTick). The
+ * runner is ASYNC: the 1 Hz tick loop never blocks on an LLM call. Decisions
+ * flow: briefing → decide (LLM or mock) → Zod parse (one retry on garbage) →
+ * world.applyAction → broadcast.
+ */
+import {
+  AgentActionSchema,
+  type AgentAction,
+  type CityBriefing,
+} from '@autopolis/core';
+import type { World } from '../world';
+
+export type DecideFn = (briefing: CityBriefing) => Promise<AgentAction> | AgentAction;
+
+export interface AgentSpec {
+  agentId: string;
+  decide: DecideFn;
+  intervalTicks: number;
+  minTick: number;
+}
+
+export interface RunnerEvent {
+  agentId: string;
+  action: AgentAction | null;
+  applied: boolean;
+  message: string;
+}
+
+export class AgentRunner {
+  private lastTick: Record<string, number> = {};
+  /**
+   * Agents with a decision currently in flight. The LLM timeout (10 s) is
+   * close to the 15-tick interval, so without this a slow call would overlap
+   * the next decision window and two runs would apply actions for the same
+   * agent concurrently.
+   */
+  private inFlight = new Set<string>();
+
+  constructor(readonly agents: AgentSpec[]) {}
+
+  /** True when some agent is due to decide at the current tick. */
+  due(world: World): AgentSpec | null {
+    for (const spec of this.agents) {
+      if (this.inFlight.has(spec.agentId)) continue;
+      const last = this.lastTick[spec.agentId] ?? 0;
+      if (world.tick >= spec.minTick && world.tick - last >= spec.intervalTicks) {
+        return spec;
+      }
+    }
+    return null;
+  }
+
+  markRun(spec: AgentSpec, world: World): void {
+    this.lastTick[spec.agentId] = world.tick;
+  }
+
+  /** Run one due agent end-to-end. Resolves with the outcome. */
+  async run(world: World, spec: AgentSpec): Promise<RunnerEvent> {
+    this.markRun(spec, world);
+    this.inFlight.add(spec.agentId);
+    try {
+      const briefing = world.briefing();
+      const decided = await spec.decide(briefing);
+      return this.applyDecided(world, spec, decided);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { agentId: spec.agentId, action: null, applied: false, message: `decision failed: ${message}` };
+    } finally {
+      this.inFlight.delete(spec.agentId);
+    }
+  }
+
+  private applyDecided(world: World, spec: AgentSpec, decided: AgentAction): RunnerEvent {
+    // Validate against the action contract before touching the world. The
+    // LLM decide path parses upstream, but the runner must not trust any
+    // decide function blindly — a bad action is rejected, never applied.
+    let action = decided;
+    if (action.agent_id !== spec.agentId) action = { ...action, agent_id: spec.agentId };
+    const parsed = AgentActionSchema.safeParse(action);
+    if (!parsed.success) {
+      return {
+        agentId: spec.agentId,
+        action: null,
+        applied: false,
+        message: `invalid action: ${parsed.error.issues.map((i) => i.message).join('; ')}`,
+      };
+    }
+    const result = world.applyAction(parsed.data);
+    return {
+      agentId: spec.agentId,
+      action: parsed.data,
+      applied: result.ok,
+      message: result.message,
+    };
+  }
+}
