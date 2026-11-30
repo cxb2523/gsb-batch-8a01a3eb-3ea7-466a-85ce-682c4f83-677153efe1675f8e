@@ -84,6 +84,9 @@ GameState.prototype.create = function() {
   registerKey(this, Phaser.Keyboard.LEFT, 'left');
   registerKey(this, Phaser.Keyboard.RIGHT, 'right');
   this.game.input.keyboard.addKey(Phaser.Keyboard.R).onDown.add(function(k) {
+    if (this.win || this.replaying) {
+      return;
+    }
     if (this.groups.title.alpha == 0 &&
         this.dialog.alpha == 0) {
       this.reset();
@@ -95,31 +98,56 @@ GameState.prototype.create = function() {
   this.win = false;
 };
 
+// Bring a level to its initial playing state. This is the single reset path
+// shared by the first level, level select, restart and moving on after a
+// replay: the map resets its own day/night visuals, ambience and objects, and
+// the player goes back to bed, naked, with an empty move history.
 GameState.prototype.loadLevel = function(i) {
   console.log('level', i);
   this.title.hide();
-  // Show dialog
-  this.groups.dialogs.alpha = 1;
   this.levelIndex = i;
-  if (this.levelIndex < levels.length) {
-    this.map.stop();
-    this.map = new Map(this.game, this.groups.bg, levels[this.levelIndex].level);
-    this.dialog.setTexts(levels[this.levelIndex].texts);
-    this.dialog.alpha = 1;
-  } else {
-    if (this.levelIndex >= levels.length) {
-      // Show end game screen
-      console.log('Winner');
-      this.win = true;
-      this.makeWinScreen();
-      return;
-    }
+
+  if (this.levelIndex >= levels.length) {
+    // No more levels: show the end game screen.
+    console.log('Winner');
+    this.showWinScreen();
+    return;
   }
+
+  if (this.map) {
+    this.map.destroy();
+  }
+  this.map = new Map(this.game, this.groups.bg, levels[this.levelIndex].level);
+
+  this.dialog.setTexts(levels[this.levelIndex].texts);
+  this.dialog.alpha = 1;
+  this.groups.dialogs.alpha = 1;
+
+  this.resetLevelState();
+};
+
+// Reset everything that belongs to "playing a level" without touching the
+// level's geometry or dialog text. Shared by loadLevel() and reset().
+GameState.prototype.resetLevelState = function() {
+  this.win = false;
+  this.replaying = false;
+  this.instantReplayTween.pause();
+  this.instantReplay.alpha = 0;
+  this.instantReplayCounter = 0;
   this.moves = [];
   this.movesIndex = -1;
+  this.lastDirection = null;
+  this.moveRepeatCounter = 17;
+  this.allowSpecialMovement = false;
+  this.shoveCounter = 0;
+  this.hintTextTween.pause();
+  this.hintText.alpha = 0;
+  this.hintDisplayCounter = 0;
+
+  this.map.reset();
   this.player.move(this.map.getBed());
   this.player.strip();
-}
+};
 
 GameState.prototype.stopReplay = function() {
   this.instantReplayTween.pause();
@@ -134,6 +162,12 @@ GameState.prototype.stopReplay = function() {
 };
 
 GameState.prototype.update = function() {
+  // Once the game is won nothing may move or replay again, no matter what the
+  // keyboard is doing.
+  if (this.win) {
+    this.lastDirection = null;
+    return;
+  }
   // Automove
   if (this.lastDirection != null) {
     this.moveRepeatCounter--;
@@ -197,8 +231,7 @@ GameState.prototype.move = function(dir) {
       if (this.levelIndex >= levels.length) {
         // Show end game screen
         console.log('Winner');
-        this.win = true;
-        this.makeWinScreen();
+        this.showWinScreen();
         return;
       }
       this.dialog.alpha = 0;
@@ -295,11 +328,26 @@ GameState.prototype.move = function(dir) {
 };
 
 GameState.prototype.reset = function(k) {
-  this.moves = [];
-  this.map.reset();
-  this.movesIndex = -1;
-  this.player.move(this.map.getBed());
-  this.player.strip();
+  // Restarting the current level goes through the same reset path as loading
+  // it fresh: the map restores night visuals, ambience and all objects, and
+  // the player returns to the bed, stripped.
+  this.resetLevelState();
+};
+
+// Show the end-of-game victory screen exactly once and freeze all input.
+GameState.prototype.showWinScreen = function() {
+  if (this.win) {
+    return;
+  }
+  this.win = true;
+  this.lastDirection = null;
+  this.replaying = false;
+  this.instantReplayTween.pause();
+  this.instantReplay.alpha = 0;
+  this.dialog.alpha = 0;
+  this.hintTextTween.pause();
+  this.hintText.alpha = 0;
+  this.makeWinScreen();
 };
 
 GameState.prototype.makeWinScreen = function() {

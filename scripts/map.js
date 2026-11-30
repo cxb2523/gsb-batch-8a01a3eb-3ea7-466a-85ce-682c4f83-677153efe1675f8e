@@ -1,56 +1,63 @@
+// Tile index for the time of day: 0 = light/morning (birds), 1 = dark/night
+// (crickets). Every level begins at night and brightens to morning once the
+// intro dialog is dismissed.
+var NIGHT_TILE_INDEX = 1;
+var DAY_TILE_INDEX = 0;
+
 var Map = function(game, group, mapName) {
+  this.group = group;
   this.map = game.add.tilemap(mapName);
   this.map.addTilesetImage('Tiles', 'tiles_light');
   this.layerBack = this.map.createLayer('Background');
   this.layerBack.scale = {x:2, y:2};
   group.add(this.layerBack);
-  
+
   this.walls = this.map.createLayer('Walls');
   this.walls.scale = {x:2, y:2};
   group.add(this.walls);
-  
+
   this.map.addTilesetImage('Good', 'tiles_before');
   this.before = this.map.createLayer('Good');
   this.before.scale = {x:2, y:2};
   group.add(this.before);
-  
+
   this.map.addTilesetImage('Broken', 'tiles_after');
   this.after = this.map.createLayer('Broken');
   this.after.scale = {x:2, y:2};
   group.add(this.after);
-  
+
   this.map.addTilesetImage('Bed', 'tiles_bed');
   this.bed = this.map.createLayer('Bed');
   this.bed.scale = {x:2, y:2};
   group.add(this.bed);
-  
+
   this.map.addTilesetImage('Decor', 'decor');
-  var decor = this.map.createLayer('Decor');
-  decor.scale = {x:2, y:2};
-  group.add(decor);
-  
+  this.decor = this.map.createLayer('Decor');
+  this.decor.scale = {x:2, y:2};
+  group.add(this.decor);
+
   this.sounds = [game.add.audio("birds"), game.add.audio("crickets")];
-  this.currentTileIndex = 0;
-  
-  this.reset();
-  
-  // Switch to daytime
-  if (this.currentTileIndex !== 0) {
-    this.switchTiles();
-  }
+  // Night is the starting state of every level: dark tiles + crickets.
+  this.currentTileIndex = NIGHT_TILE_INDEX;
+  this.setTimeOfDay(NIGHT_TILE_INDEX);
+  this.resetObjects();
 };
 
+// Reset the map to its initial state: night visuals and ambience, and every
+// object in its undisrupted state (nothing destroyed). All state that belongs
+// to the map is owned here so the rest of the game never has to know how it is
+// stored or undone.
 Map.prototype.reset = function() {
-  // Make sure we are at night
-  if (this.currentTileIndex != 1) {
-    this.switchTiles();
-  }
-  
-  var x;
-  var y;
-  var tilePos;
-  
-  // Set all "before" tiles to invisible
+  this.setTimeOfDay(NIGHT_TILE_INDEX);
+  this.resetObjects();
+};
+
+// Put every object back in its initial, undisrupted state. The "after" layer
+// is what the level normally draws (intact furniture); the "before" layer holds
+// the already-wrecked version, hidden until the player breaks the intact one.
+// Clearing alpha on every tile, not just object tiles, matches the state the
+// layers start in.
+Map.prototype.resetObjects = function() {
   var objectsBefore = this.before.getTiles(0, 0,
                                            this.before.width,
                                            this.before.height);
@@ -58,8 +65,7 @@ Map.prototype.reset = function() {
     objectsBefore[i].alpha = 0;
   }
   this.before.dirty = true;
-  
-  // Set all "after" tiles to visible
+
   var objectsAfter = this.after.getTiles(0, 0,
                                          this.after.width,
                                          this.after.height);
@@ -70,15 +76,44 @@ Map.prototype.reset = function() {
 };
 
 Map.prototype.switchTiles = function() {
-  if (this.sounds[this.currentTileIndex].isPlaying) {
-    this.sounds[this.currentTileIndex].stop();
+  this.setTimeOfDay(DAY_TILE_INDEX);
+};
+
+// Make the map (and its ambience) show a given time of day. Idempotent: calling
+// it with the state that is already showing does not restart the audio.
+Map.prototype.setTimeOfDay = function(index) {
+  var changed = (index !== this.currentTileIndex);
+  this.currentTileIndex = index;
+  this.setTileset(index);
+  // Only restart the ambience on an actual change so reset() cannot bump the
+  // sound every time a level is (re)loaded.
+  if (!changed && this.sounds[index].isPlaying) {
+    return;
   }
-  this.currentTileIndex = (this.currentTileIndex + 1) % 2;
-  this.sounds[this.currentTileIndex].play('', 0, 0.05, true);
-  var tileset = ['tiles_light', 'tiles'][this.currentTileIndex];
+  this._stopSounds();
+  this._playCurrentSound();
+};
+
+// Show the background/wall tileset for a given time of day. Kept separate from
+// the sound handling so reset() can jump straight to a known state instead of
+// toggling relative to whatever the previous level left behind.
+Map.prototype.setTileset = function(index) {
+  var tileset = ['tiles_light', 'tiles'][index];
   this.map.addTilesetImage('Tiles', tileset);
   this.layerBack.dirty = true;
   this.walls.dirty = true;
+};
+
+Map.prototype._stopSounds = function() {
+  for (var i = 0; i < this.sounds.length; i++) {
+    if (this.sounds[i].isPlaying) {
+      this.sounds[i].stop();
+    }
+  }
+};
+
+Map.prototype._playCurrentSound = function() {
+  this.sounds[this.currentTileIndex].play('', 0, 0.05, true);
 };
 
 // Count the number of tiles that satisfy a condition
@@ -116,7 +151,6 @@ Map.prototype.isWall = function(grid) {
   if (this.isRealWall(grid)) {
     return true;
   }
-  
   // Also check already-unbroken items
   // These shouldn't be broken again
   var unbroken = this.map.getTile(grid.x, grid.y, this.before);
@@ -170,5 +204,34 @@ Map.prototype.restoreAt = function(grid, dir) {
 };
 
 Map.prototype.stop = function() {
-  this.sounds[this.currentTileIndex].stop();
+  this._stopSounds();
+};
+
+// Release everything this map owns so a level change cannot leak stale layers
+// or ambience into the next level.
+Map.prototype.destroy = function() {
+  this._stopSounds();
+  var layers = [this.layerBack, this.walls, this.before, this.after,
+                this.bed, this.decor];
+  for (var i = 0; i < layers.length; i++) {
+    if (!layers[i]) {
+      continue;
+    }
+    if (this.group) {
+      this.group.remove(layers[i], true, true);
+    } else {
+      layers[i].destroy();
+    }
+  }
+  for (var j = 0; j < this.sounds.length; j++) {
+    this.sounds[j].destroy();
+  }
+  this.sounds = [];
+  this.layerBack = null;
+  this.walls = null;
+  this.before = null;
+  this.after = null;
+  this.bed = null;
+  this.decor = null;
+  this.map = null;
 };

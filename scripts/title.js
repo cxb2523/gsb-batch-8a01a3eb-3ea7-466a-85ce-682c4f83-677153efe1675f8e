@@ -33,6 +33,10 @@ var Title = function(game, group, gameState) {
 
   this.group = group;
   this.sound = game.add.sound('beep');
+  // Keep the buttons so hiding the title can make them inert. A hidden title
+  // must not keep swallowing clicks (which would jump to another level in the
+  // middle of play or after a win).
+  this.buttons = [];
 
   var levelsCompleted =
     parseInt(localStorage["DrunkenViking.levels"]);
@@ -57,6 +61,7 @@ var Title = function(game, group, gameState) {
         this.sound.play();
       }
     }(i), this);
+    this.buttons.push(button);
     group.add(button);
 
     var label = game.add.text(x, y + 20,
@@ -72,5 +77,12 @@ var Title = function(game, group, gameState) {
 
 Title.prototype.hide = function() {
   this.group.alpha = 0;
+  this.setButtonsEnabled(false);
   this.sound.play();
+};
+
+Title.prototype.setButtonsEnabled = function(enabled) {
+  for (var i = 0; i < this.buttons.length; i++) {
+    this.buttons[i].inputEnabled = enabled;
+  }
 };
