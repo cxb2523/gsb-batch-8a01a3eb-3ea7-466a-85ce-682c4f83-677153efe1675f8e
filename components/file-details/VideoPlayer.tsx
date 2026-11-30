@@ -39,6 +39,15 @@ interface TimeUpdateDetail {
   currentTime: number;
 }
 
+/** Saved progress must exceed this many seconds before a resume prompt shows. */
+const RESUME_THRESHOLD_SECONDS = 10;
+
+/** Conversion cache entry: tracks derived from a single original subtitle src. */
+interface CachedTrack {
+  track: SubtitleTrack;
+  blobUrl: string | null;
+}
+
 interface VideoAudioPreviewProps {
   src: string;
   title: string;
@@ -83,6 +92,22 @@ export default function VideoPlayer({
 
   const tPlayer = useTranslations("VideoPlayer");
 
+  /**
+   * Conversion cache keyed by the ORIGINAL subtitle src. Converting the same
+   * SRT twice (e.g. the track is re-selected after switching videos) reuses the
+   * cached VTT blob instead of fetching/converting again. Entries are evicted
+   * once no current track references them; the component-level cache also means
+   * a slow request resolved after switching videos can never attach its result
+   * to the new video (see the `active` guard in the effect below).
+   */
+  const subtitleCacheRef = useRef<Map<string, CachedTrack>>(new Map());
+  /** fileId the mounted player was created for; guards every progress write. */
+  const fileIdRef = useRef<string | null>(null);
+  /** Whether the current src has already made its resume-prompt decision. */
+  const resumeDecidedRef = useRef(false);
+  /** fileId the open resume prompt belongs to. */
+  const resumeFileIdRef = useRef<string | null>(null);
+
   useEffect(() => {
     setIsMobile(/iPhone|iPad|iPod|Android/i.test(navigator.userAgent));
 
@@ -112,17 +137,28 @@ export default function VideoPlayer({
 
   useEffect(() => {
     let active = true;
-    const createdUrls: string[] = [];
+    const cache = subtitleCacheRef.current;
+    const tracks = subtitleTracks ?? [];
+    // Blob URLs created by this run that never made it into the cache.
+    const orphanedUrls: string[] = [];
+
+    // A new set of tracks owns the player now: never keep the previous
+    // video's processed subtitles mounted while the new ones resolve.
+    setProcessedTracks([]);
 
     const processTracks = async () => {
-      if (!subtitleTracks) {
-        if (active) setProcessedTracks([]);
-        return;
-      }
+      const converted = await Promise.all(
+        tracks.map(async (track): Promise<SubtitleTrack> => {
+          const cached = cache.get(track.src);
+          if (cached) {
+            // Same subtitle selected again: reuse the previous conversion,
+            // never fetch or create a second blob URL for it.
+            return cached.track;
+          }
 
-      const tracks = await Promise.all(
-        subtitleTracks.map(async (track) => {
           if (track.src.startsWith("blob:") || track.src.endsWith(".vtt")) {
+            const entry: CachedTrack = { track, blobUrl: null };
+            cache.set(track.src, entry);
             return track;
           }
 
@@ -131,14 +167,28 @@ export default function VideoPlayer({
             const text = await response.text();
 
             if (text.trim().startsWith("WEBVTT")) {
+              if (active) cache.set(track.src, { track, blobUrl: null });
               return track;
             }
 
             const vtt = srtToVtt(text);
             const blob = new Blob([vtt], { type: "text/vtt" });
             const url = URL.createObjectURL(blob);
-            createdUrls.push(url);
-            return { ...track, src: url };
+            const processed = { ...track, src: url };
+
+            if (active) {
+              cache.set(track.src, { track: processed, blobUrl: url });
+            } else {
+              // The effect went stale (video switched / unmounted) while the
+              // request was in flight: drop the conversion result instead of
+              // touching state that now belongs to another video, and release
+              // the blob URL it created.
+              orphanedUrls.push(url);
+              logger.debug(
+                "[VideoPlayer] Discarding stale subtitle conversion result",
+              );
+            }
+            return processed;
           } catch (e) {
             logger.error(
               { err: e },
@@ -149,16 +199,41 @@ export default function VideoPlayer({
         }),
       );
 
-      if (active) setProcessedTracks(tracks);
+      if (!active) {
+        orphanedUrls.forEach((url) => URL.revokeObjectURL(url));
+        return;
+      }
+
+      // Evict conversions no longer referenced by the current track list,
+      // releasing their blob URLs so old subtitles don't leak across videos.
+      const currentSrcs = new Set(tracks.map((track) => track.src));
+      cache.forEach((entry, originalSrc) => {
+        if (!currentSrcs.has(originalSrc)) {
+          if (entry.blobUrl) URL.revokeObjectURL(entry.blobUrl);
+          cache.delete(originalSrc);
+        }
+      });
+
+      setProcessedTracks(converted);
     };
 
     processTracks();
 
     return () => {
       active = false;
-      createdUrls.forEach((url) => URL.revokeObjectURL(url));
     };
   }, [subtitleTracks]);
+
+  // Release every cached blob URL when the player itself unmounts.
+  useEffect(() => {
+    const cache = subtitleCacheRef.current;
+    return () => {
+      cache.forEach((entry) => {
+        if (entry.blobUrl) URL.revokeObjectURL(entry.blobUrl);
+      });
+      cache.clear();
+    };
+  }, []);
 
   const fileIdMatch = src.match(/fileId=([^&]+)/);
   const fileId = fileIdMatch ? fileIdMatch[1] : null;
@@ -170,9 +245,14 @@ export default function VideoPlayer({
     setLastTime(0);
     setRetryCount(0);
     setHasResumed(false);
+    // The previous file's resume state must never carry into the new video.
     setShowResumePrompt(false);
+    setResumeTime(0);
     setUpNextCountdown(null);
-  }, [src]);
+    fileIdRef.current = fileId;
+    resumeFileIdRef.current = null;
+    resumeDecidedRef.current = false;
+  }, [src, fileId]);
 
   const handleRetry = () => {
     if (playerRef.current && playerRef.current.currentTime > 0) {
@@ -225,25 +305,35 @@ export default function VideoPlayer({
       }
       player.play().catch(() => {});
       setHasResumed(true);
-    } else if (
-      fileId &&
-      videoProgress[fileId] &&
-      playerRef.current &&
-      !hasResumed
-    ) {
-      const savedTime = videoProgress[fileId];
-      if (savedTime > 10) {
-        setResumeTime(savedTime);
-        setShowResumePrompt(true);
-      }
+      return;
+    }
+
+    // Decide about the resume prompt exactly once per src, and only for the
+    // file the player was actually created with. Once the current video has
+    // started playing on its own, a later can-play (e.g. after a stall) must
+    // not surface a prompt mid-playback.
+    if (resumeDecidedRef.current || !fileId) return;
+    resumeDecidedRef.current = true;
+
+    const savedTime = videoProgress[fileId];
+    if (savedTime && savedTime > RESUME_THRESHOLD_SECONDS) {
+      setResumeTime(savedTime);
+      resumeFileIdRef.current = fileId;
+      setShowResumePrompt(true);
     }
   };
 
   const performResume = () => {
+    // Bind the action to the file the prompt was shown for: a src change
+    // while the overlay was animating out must not seek the new video.
+    const targetFileId = resumeFileIdRef.current;
+    if (!targetFileId || targetFileId !== fileIdRef.current) return;
+
     if (playerRef.current && resumeTime > 0) {
       playerRef.current.currentTime = resumeTime;
       setHasResumed(true);
       setShowResumePrompt(false);
+      resumeFileIdRef.current = null;
       setTimeout(() => {
         playerRef.current
           ?.play()
@@ -255,9 +345,15 @@ export default function VideoPlayer({
   };
 
   const skipResume = () => {
-    if (fileId) setVideoProgress(fileId, 0);
+    // The "start over" choice clears the progress of the file the prompt
+    // belongs to, never whatever file is mounted now.
+    const targetFileId = resumeFileIdRef.current;
+    if (!targetFileId || targetFileId !== fileIdRef.current) return;
+
+    setVideoProgress(targetFileId, 0);
     setResumeTime(0);
     setShowResumePrompt(false);
+    resumeFileIdRef.current = null;
     setHasResumed(true);
     if (playerRef.current) {
       playerRef.current.currentTime = 0;
@@ -272,9 +368,10 @@ export default function VideoPlayer({
   };
 
   const handleTimeUpdate = (detail: TimeUpdateDetail) => {
-    if (fileId && detail.currentTime > 5 && !showResumePrompt) {
+    const activeFileId = fileIdRef.current;
+    if (activeFileId && detail.currentTime > 5 && !showResumePrompt) {
       if (Math.floor(detail.currentTime) % 10 === 0) {
-        setVideoProgress(fileId, detail.currentTime);
+        setVideoProgress(activeFileId, detail.currentTime);
       }
     }
   };
@@ -309,7 +406,8 @@ export default function VideoPlayer({
         poster={poster?.replace("=s220", "=s1280")}
         aspectRatio={type === "video" ? "16/9" : undefined}
         onEnded={() => {
-          if (fileId) setVideoProgress(fileId, 0);
+          const endedFileId = fileIdRef.current;
+          if (endedFileId) setVideoProgress(endedFileId, 0);
 
           if (playerRef.current) {
             const { currentTime, duration } = playerRef.current;
